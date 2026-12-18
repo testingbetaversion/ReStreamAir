@@ -37,6 +37,7 @@
 #include "rs_proc.h"
 #include "rs_state.h"
 #include "rs_thread.h"
+#include "rs_tsout.h"
 #include "rs_ttml.h"
 #include "rs_url.h"
 
@@ -2436,6 +2437,48 @@ static void test_mpegts(void) {
     rs_ts_mux_destroy(m);
 }
 
+static void test_tsout(void) {
+    char err[256];
+    bool srt = rs_tsout_have_srt();
+    check("tsout/probe udp", rs_tsout_probe("udpSrt", "udp://127.0.0.1:1234", err, sizeof err) == 0);
+    check("tsout/probe udp ipv6+pkt_size",
+          rs_tsout_probe("udpSrt", "udp://[::1]:1234?pkt_size=1316", err, sizeof err) == 0);
+    check("tsout/probe udp multicast options",
+          rs_tsout_probe("udpSrt",
+                         "udp://239.1.2.3:1234?pkt_size=1316&ttl=4&iface=127.0.0.1&localaddr=127.0.0.1",
+                         err, sizeof err) == 0);
+    check("tsout/probe udp mcast_iface alias",
+          rs_tsout_probe("udpSrt", "udp://239.1.2.3:1234?mcast_iface=lo&ttl=1", err, sizeof err) == 0);
+    err[0] = '\0';
+    check("tsout/probe udp rejects bad pkt_size",
+          rs_tsout_probe("udpSrt", "udp://127.0.0.1:1234?pkt_size=1317", err, sizeof err) != 0 && err[0]);
+    check("tsout/probe udp rejects ttl zero", rs_tsout_probe("udpSrt", "udp://239.1.2.3:1234?ttl=0", err, sizeof err) != 0);
+    check("tsout/probe udp rejects ttl high", rs_tsout_probe("udpSrt", "udp://239.1.2.3:1234?ttl=256", err, sizeof err) != 0);
+    check("tsout/probe udp rejects empty iface", rs_tsout_probe("udpSrt", "udp://239.1.2.3:1234?iface=", err, sizeof err) != 0);
+    check("tsout/probe udp rejects empty localaddr", rs_tsout_probe("udpSrt", "udp://127.0.0.1:1234?localaddr=", err, sizeof err) != 0);
+    check("tsout/probe udp requires port", rs_tsout_probe("udpSrt", "udp://127.0.0.1", err, sizeof err) != 0);
+    check("tsout/probe udp rejects http", rs_tsout_probe("udpSrt", "http://127.0.0.1:80", err, sizeof err) != 0);
+    check("tsout/probe srtServer bare port", (rs_tsout_probe("srtServer", "9000", err, sizeof err) == 0) == srt);
+    check("tsout/probe srtServer empty defaults to 9000", (rs_tsout_probe("srtServer", "", err, sizeof err) == 0) == srt);
+    check("tsout/probe srtServer srt url", (rs_tsout_probe("srtServer", "srt://127.0.0.1:9000", err, sizeof err) == 0) == srt);
+    check("tsout/probe srtServer refuses caller mode",
+          rs_tsout_probe("srtServer", "srt://127.0.0.1:9000?mode=caller", err, sizeof err) != 0);
+    check("tsout/probe srt caller streamid",
+          (rs_tsout_probe("udpSrt", "srt://127.0.0.1:9000?streamid=abc&latency=200", err, sizeof err) == 0) == srt);
+    check("tsout/probe srt rejects unknown option",
+          rs_tsout_probe("udpSrt", "srt://127.0.0.1:9000?bogus=1", err, sizeof err) != 0);
+    check("tsout/probe srt rejects short passphrase",
+          rs_tsout_probe("udpSrt", "srt://127.0.0.1:9000?passphrase=short", err, sizeof err) != 0);
+    check("tsout/probe customPipe command", rs_tsout_probe("customPipe", "cat", err, sizeof err) == 0);
+    check("tsout/probe customPipe quoted",
+          rs_tsout_probe("customPipe", "python3 -u '/tmp/a b.py'", err, sizeof err) == 0);
+    check("tsout/probe customPipe empty", rs_tsout_probe("customPipe", "", err, sizeof err) != 0);
+    check("tsout/probe customPipe bad quote",
+          rs_tsout_probe("customPipe", "cat 'unfinished", err, sizeof err) != 0);
+    check("tsout/probe hls", rs_tsout_probe("hls", "", err, sizeof err) == 0);
+    check("tsout/probe unknown mode", rs_tsout_probe("nope", "x", err, sizeof err) != 0);
+}
+
 static void test_live_window(void) {
     // First poll of a representation: no backlog, so stay at the live edge
     // rather than dragging in the whole DVR buffer.
@@ -3064,6 +3107,7 @@ int main(int argc, char **argv) {
     test_cenc_schemes();
     test_mpegts();
     test_ts_image_wrapper();
+    test_tsout();
     test_m3u8_filter_master();
     test_hls_engine_source();
     test_metrics_connections();

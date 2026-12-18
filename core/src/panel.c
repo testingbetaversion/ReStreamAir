@@ -1,4 +1,5 @@
 #include "rs_panel.h"
+#include "rs_tsout.h"
 #include "rs_provider_options.h"
 
 #include <stdio.h>
@@ -201,7 +202,7 @@ static rs_json *stream_build(const rs_json *body, const char *id) {
     rs_json_obj_set_str(s, "inputMode", input_ok ? input_mode : "internal");
 
     const char *output_mode = rs_json_obj_str(body, "outputMode", "hls");
-    static const char *valid_outputs[] = {"hls", "srtServer", "udpSrt", "custom"};
+    static const char *valid_outputs[] = {"hls", "srtServer", "udpSrt", "customPipe", "custom"};
     bool output_ok = false;
     for (size_t i = 0; i < sizeof(valid_outputs) / sizeof(valid_outputs[0]); i++) {
         if (strcmp(output_mode, valid_outputs[i]) == 0) { output_ok = true; break; }
@@ -317,7 +318,14 @@ static rs_json *stream_view(const rs_state *st, const rs_json *stream, const cha
     // "engine" is the internal live engine taking an HLS source: no FFmpeg
     // process, same outputs as a DASH stream on the engine.
     bool engine_hls = strcmp(input_mode, "engine") == 0 && strcmp(kind, "m3u8") == 0;
-    bool process_pipeline = (strcmp(input_mode, "internal") != 0 && !engine_hls) || strcmp(output_mode, "hls") != 0;
+    bool engine_source = (strcmp(kind, "mpd") == 0 && strcmp(input_mode, "internal") == 0) || engine_hls;
+    bool native_output = strcmp(output_mode, "hls") == 0 ||
+        (engine_source &&
+         (strcmp(output_mode, "customPipe") == 0 ||
+          ((strcmp(output_mode, "srtServer") == 0 || strcmp(output_mode, "udpSrt") == 0) &&
+           rs_tsout_probe(output_mode, rs_json_obj_str(stream, "outputTarget", ""), NULL, 0) == 0)));
+    bool process_pipeline = (strcmp(input_mode, "internal") != 0 && !engine_hls) ||
+                            (strcmp(output_mode, "hls") != 0 && !native_output);
 
     // Slug for the play URL: the name slug when unique, else the id.
     char *slug = rs_panel_slugify(name);

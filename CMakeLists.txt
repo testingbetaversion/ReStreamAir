@@ -58,6 +58,7 @@ add_library(restream_base STATIC
     core/src/sysstats.c
     core/src/cenc.c
     core/src/mpegts.c
+    core/src/tsout.c
     core/src/ttml.c
     core/src/hls_decrypt.c
     core/src/audio_delay.c
@@ -77,7 +78,27 @@ if(WIN32)
     # bcrypt: BCryptGenRandom, for rs_random_bytes.
     # advapi32: the token and ACL calls state.c uses to create state.json with an
     #           owner-only DACL, since Windows has no 0600.
-    target_link_libraries(restream_base PUBLIC bcrypt advapi32)
+    # ws2_32: UDP/SRT output sockets in tsout.c.
+    target_link_libraries(restream_base PUBLIC bcrypt advapi32 ws2_32)
+endif()
+
+# Native SRT output is optional: UDP and program-pipe outputs need no extra
+# library, and the FFmpeg pipeline still handles SRT when libsrt is absent.
+# When libsrt's development files are found, tsout.c compiles caller/listener
+# support in and links the library it was discovered with.
+option(RS_WITH_SRT "Enable native SRT output when libsrt is available" ON)
+if(RS_WITH_SRT AND NOT MSVC AND NOT CMAKE_CROSSCOMPILING)
+    find_package(PkgConfig QUIET)
+    if(PKG_CONFIG_FOUND)
+        pkg_check_modules(RS_SRT QUIET IMPORTED_TARGET srt)
+        if(RS_SRT_FOUND)
+            target_compile_definitions(restream_base PRIVATE RS_HAVE_SRT=1)
+            target_link_libraries(restream_base PUBLIC PkgConfig::RS_SRT)
+            message(STATUS "restreamair: native SRT output enabled (libsrt ${RS_SRT_VERSION})")
+        else()
+            message(STATUS "restreamair: libsrt not found — native SRT output disabled; UDP and pipe outputs available")
+        endif()
+    endif()
 endif()
 
 # ---- restream_core: the HTTP server, built on mongoose ----------------------

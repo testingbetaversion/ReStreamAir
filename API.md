@@ -476,7 +476,7 @@ across PUT; it is not writable through the ordinary editor route.
 | `audioDelayMs` | Signed integer milliseconds, default 0. |
 | `decryptionKeys`, `hlsKey`, `hlsIV` | Strings, `""`. DASH KID:KEY pairs; HLS AES key/IV in hex. |
 | `inputMode` | `internal` default, `engine`, `hlsBuffered`, `ffmpegResident`, `ffmpegTsHls`, `ffmpegMultiTsHls`, `ffmpegFmp4Hls`, `pipe`, `nm3u8dlre`. |
-| `outputMode`, `outputTarget` | `hls` default, `srtServer`, `udpSrt`, `custom`; destination string `""`. Some combinations are not implemented. |
+| `outputMode`, `outputTarget` | `hls` default, `srtServer`, `udpSrt`, `customPipe`, `custom`; destination string `""`. See below for the native internal-engine outputs and FFmpeg fallback. |
 | `pipeCommand`, `nm3u8dlreParams` | Strings, `""`; argv-style command / external-tool options. |
 | `cdnUrls` | HTTP(S) URL string array, `[]`. Invalid entries are dropped. |
 | `cdnHeaders` | Session output: per-CDN manifest/media headers keyed by manifest URL. Populated by the manifest script; preserved on editor saves. |
@@ -494,6 +494,36 @@ guarantee a pipeline is available: check the Start response. A successful Start
 means startup was accepted, not that a playable segment is already buffered.
 
 `hlsBuffered` requires `kind: "m3u8"`, `outputMode: "hls"` and installed FFmpeg.
+
+Native MPEG-TS outputs apply to internal-engine streams (`kind: "mpd"` with
+default `inputMode: "internal"`, or `kind: "m3u8"` with `inputMode: "engine"`).
+The shared MPEG-TS mux that serves `/direct/<id>.ts` and `/play/<id>/ts.m3u8`
+also feeds these outputs directly, without an FFmpeg process or disk writes:
+
+- `srtServer`: `outputTarget` is a bare port (empty defaults to `9000`), `[host:]port`,
+  or `srt://[host]:port`; the server listens and fans the muxed TS out to
+  multiple simultaneous SRT callers (up to 32). Each caller has a bounded
+  backlog, so a slow caller is dropped without blocking the others; a new caller
+  joins at the live edge and waits for the next keyframe. Requires libsrt support
+  in the build.
+- `udpSrt`: `outputTarget` is `udp://host:port` or `srt://host:port` (caller by
+  default; add `?mode=listener` to listen). UDP accepts `pkt_size` (a multiple of
+  188, default `1316`), `ttl` (1-255 multicast TTL/hops), `iface` or
+  `mcast_iface` (outgoing multicast interface, as an address or Unix interface
+  name), and `localaddr` (local source IP to bind). SRT accepts `streamid`,
+  `passphrase`, `pbkeylen`, `latency` (ms) and `conntimeo` (ms). SRT requires
+  libsrt support in the build.
+- `customPipe`: `outputTarget` is an argv-style command such as
+  `python3 /path/filter.py --flag`; the muxed TS is written to its stdin in
+  1316-byte chunks. No shell is implied; use `/bin/sh -c '...'` explicitly for
+  shell syntax.
+
+Each output is live and bounded in memory. A destination that is not connected
+or falls behind resumes at the newest keyframe join point, and a crashed pipe
+program is restarted with backoff. When native SRT support is not compiled in,
+`srtServer`/`srt://` targets fall back to the FFmpeg output pipeline instead.
+`custom` remains raw FFmpeg output arguments and is not used by the internal
+engine; use `customPipe` for a native program sink.
 
 `engine` runs an HLS source (`kind: "m3u8"`) on the internal live engine, the
 same one DASH streams use, instead of per-request pass-through: it follows one

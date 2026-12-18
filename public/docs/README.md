@@ -80,6 +80,31 @@ Selecting multiple video qualities produces an HLS master playlist. The stream U
 
 The internal remuxer is the default and does not need FFmpeg. It supports live DASH-to-HLS and HLS passthrough, buffering, CENC clear-key decryption, and HLS AES-128 decryption.
 
+For a stream running on the internal engine (DASH with the default internal
+input, or an HLS source with Internal engine input), the **Output** selector can
+also fan the shared MPEG-TS mux out directly, with no FFmpeg process and no disk
+writes:
+
+- **SRT Server** listens on a bare port (default `9000`), `[host:]port`, or
+  `srt://[host]:port` and fans MPEG-TS out to multiple simultaneous SRT callers
+  (up to 32, each with a bounded backlog; a slow caller is dropped without
+  blocking the rest).
+- **UDP/SRT Push** sends to `udp://host:port` or `srt://host:port` (caller by
+  default, `?mode=listener` to listen). UDP options are `pkt_size` (multiple of
+  188), `ttl` (1–255), `iface`/`mcast_iface` (multicast outgoing interface
+  address or interface name), and `localaddr` (local source IP to bind).
+- **Custom TS pipe** runs an argv-style command and writes MPEG-TS to its stdin.
+  No shell is implied; invoke `/bin/sh -c` explicitly for shell syntax.
+
+These outputs are live fan-out taps of the same mux used by
+`/direct/<id>.ts`: a receiver joins at the newest keyframe, output is bounded in
+memory, and a dropped destination reconnects/resumes at the next keyframe with
+backoff. HLS/Direct playback stays available on the stream. Native SRT requires
+libsrt development files at build time (`libsrt-openssl-dev` or
+`libsrt-gnutls-dev`, detected through pkg-config); when absent, those SRT modes
+fall back to the supervised FFmpeg pipeline. **Custom FFmpeg output** remains
+raw FFmpeg output arguments for FFmpeg-backed inputs and exits.
+
 For HLS downloaded and served entirely by this server, select **Input/output
 pipeline → Buffered HLS · download on first viewer**, save, and press **Start**.
 Start arms the stream. The first viewer starts a shared FFmpeg downloader;
@@ -110,7 +135,7 @@ stream script parameters to wait for all players and retain the full CDN list.
 
 FFmpeg modes run a supervised resident process for inputs or outputs that need it. Program-pipe mode runs a producer and sends its stdout to FFmpeg. The command is argv-based; shell syntax only works when you explicitly invoke a shell.
 
-Some modes shown by the panel are reserved but not fully wired. In particular, N_m3u8DL-RE resident integration and some external output modes may return `501` or an explanatory start error.
+Some modes shown by the panel are reserved but not fully wired. In particular, N_m3u8DL-RE resident integration remains unimplemented; custom FFmpeg outputs still require FFmpeg.
 
 ## Playback URLs
 
@@ -277,6 +302,9 @@ previous run started, leaving your data alone. Other options: `--bind ADDR`
 - A C11/C++17 compiler
 - libcurl development files
 - libxml2 development files
+- optional: libsrt development files (`libsrt-openssl-dev` or `libsrt-gnutls-dev`)
+  for native SRT Server / SRT caller output; without them, UDP and custom-pipe
+  outputs still work and SRT modes fall back to FFmpeg
 
 Debian/Ubuntu:
 
@@ -302,6 +330,7 @@ The manual **Build** workflow uses this reduced default set:
 | `api-smoke.py` | Real HTTP server: UI serving, login, playback authorization, keys, permissions and persistence. Once on Linux. |
 | `provider-options-smoke.py` | Provider options survive API saves and affect runtime configuration. Once on Linux. |
 | `provider-engine-smoke.py` | Real downloader/engine behavior against local sources. Once on Linux. |
+| `ts-output-smoke.py` | Native MPEG-TS fan-out: UDP push + options and custom program pipe without FFmpeg; `--srt` checks multi-caller listener and caller push via libsrt (run with libsrt in Linux CI). Once on Linux. |
 | `manifest-recovery-smoke.py` | 403 CDN fallback, fresh manifests/headers, cooldown and stale-request protection. Once on Linux. |
 | `panel-playback-smoke.js` | The panel includes playback keys only on local playback links. Once on Linux. |
 | `hls-buffer-smoke.py --multi` | First viewer starts downloading; selected qualities/audio are served locally; viewers share a worker; idle stops it. Once on Linux, with FFmpeg. |
@@ -314,6 +343,19 @@ operating systems. The standalone DLive `test_fast.py` is an offline timing
 check to run when changing those optional scripts; it is not part of core CI.
 
 ### Docker
+
+Prebuilt images for `linux/amd64` and `linux/arm64` are published on every
+release:
+
+```bash
+docker run -d --name restreamair \
+  -p 8787:8787 \
+  -v restreamair-data:/data \
+  ghcr.io/testingbetaversion/restreamair:latest
+```
+
+Tags are `latest`, the release (`1.6.0`) and its minor line (`1.6`). To build
+the image yourself instead:
 
 ```bash
 docker build -t restreamair .

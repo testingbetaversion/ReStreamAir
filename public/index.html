@@ -386,9 +386,10 @@
                 <label>Output
                   <select name="outputMode">
                     <option value="hls">HLS/Direct</option>
-                    <option value="srtServer" data-needs-ffmpeg disabled>SRT Server</option>
-                    <option value="udpSrt" data-needs-ffmpeg disabled>UDP/SRT</option>
-                    <option value="custom" data-needs-ffmpeg disabled>Custom FFmpeg output</option>
+                    <option value="srtServer">SRT Server</option>
+                    <option value="udpSrt">UDP/SRT Push</option>
+                    <option value="customPipe">Custom TS pipe (internal engine)</option>
+                    <option value="custom">Custom FFmpeg output</option>
                   </select>
                 </label>
               </div>

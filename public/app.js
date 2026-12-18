@@ -2065,9 +2065,10 @@ function fetchNM3U8DLREStatus() {
 }
 
 const OUTPUT_TARGET_HINTS = {
-  srtServer: "Port to listen on, e.g. 9000 — other tools connect to this panel to pull the stream via SRT.",
-  udpSrt: "Destination to push to, e.g. udp://host:1234 or srt://host:1234 — this panel connects out.",
-  custom: "Extra ffmpeg output arguments or a pipe command, passed through as-is.",
+  srtServer: "Port to listen on (e.g. 9000), [host:]port, or srt://[host]:port — the internal engine fans MPEG-TS out to multiple SRT callers; FFmpeg modes use FFmpeg's SRT listener.",
+  udpSrt: "udp://host:1234?pkt_size=1316&ttl=1&iface=lo&localaddr=127.0.0.1 or srt://host:1234 — the internal engine pushes MPEG-TS (no FFmpeg); FFmpeg modes use FFmpeg's output URL.",
+  customPipe: "Executable plus quoted arguments. The internal engine writes MPEG-TS to its stdin; no shell is implied (use /bin/sh -c explicitly for shell syntax).",
+  custom: "Extra FFmpeg output arguments, passed through as-is (FFmpeg modes only).",
 };
 
 function updatePipelineFieldVisibility() {
@@ -2103,7 +2104,11 @@ function updatePipelineFieldVisibility() {
   if (form.elements.pipeCommand) form.elements.pipeCommand.required = inputMode === "pipe" && !selectedProvider()?.options?.pipeCommand?.trim();
   if (form.elements.url) form.elements.url.required = inputMode !== "pipe";
 
-  const needsFfmpeg = (inputMode !== "internal" && inputMode !== "nm3u8dlre") || outputMode !== "hls";
+  const kind = form.elements.kind.value;
+  const engineInput = (kind === "mpd" && inputMode === "internal") || (kind === "m3u8" && inputMode === "engine");
+  const nativeOutput = outputMode === "hls" ||
+    (engineInput && (outputMode === "srtServer" || outputMode === "udpSrt" || outputMode === "customPipe"));
+  const needsFfmpeg = (inputMode !== "internal" && inputMode !== "nm3u8dlre") || !nativeOutput;
   const notice = $("#ffmpegNotice");
   const installRow = $("#ffmpegInstallRow");
   if (!ffmpegStatus || available) {
@@ -2113,7 +2118,7 @@ function updatePipelineFieldVisibility() {
     notice.classList.remove("hidden");
     notice.textContent = needsFfmpeg
       ? `ffmpeg isn't installed — required for the option${(inputMode !== "internal" && inputMode !== "nm3u8dlre") && outputMode !== "hls" ? "s" : ""} selected above.`
-      : `ffmpeg isn't installed. Only Internal remuxer → HLS/Direct works without it.`;
+      : `ffmpeg isn't installed. Internal-engine HLS/Direct, UDP/SRT and custom TS pipe outputs work without it.`;
     installRow.classList.toggle("hidden", !ffmpegStatus.canAutoInstall);
     if (!ffmpegStatus.canAutoInstall && ffmpegStatus.installCommand) {
       notice.textContent += ` Install it yourself: ${ffmpegStatus.installCommand}`;
@@ -2133,7 +2138,8 @@ function updatePipelineFieldVisibility() {
     if (available && ffmpegStatus.hasDash === false && isDash && needsFfmpeg) {
       missing.push("no DASH demuxer — this build was compiled without --enable-libxml2, so an .mpd input cannot be opened (and -cenc_decryption_key has nothing to decrypt). On Homebrew use ffmpeg-full; on Debian/Ubuntu a distribution ffmpeg normally has it");
     }
-    if (available && ffmpegStatus.hasSrt === false && (outputMode === "srtServer" || outputMode === "udpSrt")) {
+    if (available && needsFfmpeg && ffmpegStatus.hasSrt === false &&
+        (outputMode === "srtServer" || outputMode === "udpSrt")) {
       missing.push("no srt:// protocol — this build lacks libsrt, so the SRT output modes cannot connect");
     }
     capNotice.classList.toggle("hidden", missing.length === 0);

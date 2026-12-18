@@ -13,6 +13,7 @@ WORKDIR /src
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
        cmake build-essential libcurl4-openssl-dev libxml2-dev \
+       libsrt-gnutls-dev \
     && rm -rf /var/lib/apt/lists/*
 
 COPY CMakeLists.txt ./
@@ -25,10 +26,12 @@ RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j"$(n
 RUN ./build/restream_selftest
 
 FROM ubuntu:24.04
-# libcurl4 fetches manifests and segments, libxml2 parses an MPD, and
-# ca-certificates is what lets either touch an https:// origin at all.
+# libcurl4 fetches manifests and segments, libxml2 parses an MPD,
+# libsrt1.5-gnutls backs the native SRT listener/caller outputs, and
+# ca-certificates is what lets the HTTP client touch an https:// origin at all.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl libcurl4 libxml2 \
+       libsrt1.5-gnutls \
     && rm -rf /var/lib/apt/lists/*
 
 # An unprivileged user: nothing here needs root, and the panel binds 8787 rather

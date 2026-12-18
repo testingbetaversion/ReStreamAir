@@ -402,7 +402,6 @@ backend behavior; pipeline-specific controls identify their scope in the schema.
 | `singleVideoQuality` | Boolean. HLS pass-through and Buffered HLS offer exactly one video variant: the highest-bandwidth one `defaultVideo` allows (with `height<=720`, 720p only), or the best overall when `defaultVideo` is empty. Audio tracks stay; I-frame variants are dropped. |
 | *(stream)* `keyLimitedVideo` | Set by the server, not the operator: when a stream's licence returns keys that don't unlock the preferred video quality (Disney+ gives some devices only the lower-quality key), the start plays the best quality those keys unlock and stores its rule here (e.g. `height=540`); it overrides the provider's `defaultVideo` for that stream. A manual Start clears it and retries the preferred quality. |
 | `importParallelDownloads` | `0` (keep the default of 6) or 1–8: `parallelDownloads` given to channels and events this provider's imports create from now on. Each is one proxy connection, plus one for manifest polling. |
-| `importOnDemand` | Boolean, default off. Channels and events this provider's imports create from now on get `onDemand: true`. An `OnDemand` value in the script's entry takes precedence; an entry without one leaves an existing stream's flag as the operator set it. |
 | `importInputMode` | `""` (keep the default) or one input mode (`internal`, `engine`, `hlsBuffered`, `ffmpegResident`, `ffmpegTsHls`, `ffmpegMultiTsHls`, `ffmpegFmp4Hls`). Applied to channels and events this provider's imports create from now on; existing streams keep theirs. |
 | `legacyDashParser` | Internal DASH XML recovery mode; default parsing is strict. |
 | `useDashDelay` | Honors MPD `suggestedPresentationDelay`, bounded to 120s, taking the larger of the source delay and stream/provider buffer. |
@@ -449,7 +448,7 @@ provider.
 | `POST /api/streams/<id>/start` | No body or `{}`; `200` state. Script-based starts wait for manifest/key work before replying. |
 | `POST /api/streams/<id>/stop` | No body or `{}`; `200` state. Worker shutdown completes asynchronously. |
 | `GET /api/streams/<id>/traffic` | Live traffic of one stream: `bytesPerSecond` (last 10 s), `requestsPerMinute`, `errorsPerMinute`, `proxies` (per proxy for this stream: `inUse`, `requests`, `errors`, `bytes`, `avgMs`, `lastError`), `recent` (latest 60 requests, newest first: `ago`, `kind` manifest/media, `proxy`, `host`, `name`, `status`, `bytes`, `ms`, `ok`, `error`) and `proxyStatus` (the stream's proxy list in the `/proxies` shape). Covers the internal engine's requests; the provider script's are not recorded. |
-| `POST /api/streams/bulk` | `{"action":"stop"\|"delete","ids":["<id>",...]}`, or `{"action":"set","ids":[…],"fields":{"inputMode":"hlsBuffered"}}` to change only the input mode (running streams switch at once), or `"fields":{"parallelDownloads":2}` (1–8), or `"fields":{"onDemand":true\|false}` to turn On Demand on or off; `200` state after one save. Unknown ids are skipped. Starts are per stream only. |
+| `POST /api/streams/bulk` | `{"action":"stop"\|"delete","ids":["<id>",...]}`, or `{"action":"set","ids":[…],"fields":{"inputMode":"hlsBuffered"}}` to change only the input mode (running streams switch at once), or `"fields":{"parallelDownloads":2}` (1–8); `200` state after one save. Unknown ids are skipped. Starts are per stream only. |
 | `POST /api/probe` | Source probe request below; `200` probe result. |
 
 Create requires nonblank `name` and HTTP(S) `url`. For `inputMode: "pipe"`,
@@ -477,7 +476,7 @@ across PUT; it is not writable through the ordinary editor route.
 | `audioDelayMs` | Signed integer milliseconds, default 0. |
 | `decryptionKeys`, `hlsKey`, `hlsIV` | Strings, `""`. DASH KID:KEY pairs; HLS AES key/IV in hex. |
 | `inputMode` | `internal` default, `engine`, `hlsBuffered`, `ffmpegResident`, `ffmpegTsHls`, `ffmpegMultiTsHls`, `ffmpegFmp4Hls`, `pipe`, `nm3u8dlre`. |
-| `outputMode`, `outputTarget` | `hls` default, `srtServer`, `udpSrt`, `custom`; destination string `""`. Some combinations are not implemented. |
+| `outputMode`, `outputTarget` | `hls` default, `srtServer`, `udpSrt`, `customPipe`, `custom`; destination string `""`. See below for the native internal-engine outputs and FFmpeg fallback. |
 | `pipeCommand`, `nm3u8dlreParams` | Strings, `""`; argv-style command / external-tool options. |
 | `cdnUrls` | HTTP(S) URL string array, `[]`. Invalid entries are dropped. |
 | `cdnHeaders` | Session output: per-CDN manifest/media headers keyed by manifest URL. Populated by the manifest script; preserved on editor saves. |
@@ -495,6 +494,36 @@ guarantee a pipeline is available: check the Start response. A successful Start
 means startup was accepted, not that a playable segment is already buffered.
 
 `hlsBuffered` requires `kind: "m3u8"`, `outputMode: "hls"` and installed FFmpeg.
+
+Native MPEG-TS outputs apply to internal-engine streams (`kind: "mpd"` with
+default `inputMode: "internal"`, or `kind: "m3u8"` with `inputMode: "engine"`).
+The shared MPEG-TS mux that serves `/direct/<id>.ts` and `/play/<id>/ts.m3u8`
+also feeds these outputs directly, without an FFmpeg process or disk writes:
+
+- `srtServer`: `outputTarget` is a bare port (empty defaults to `9000`), `[host:]port`,
+  or `srt://[host]:port`; the server listens and fans the muxed TS out to
+  multiple simultaneous SRT callers (up to 32). Each caller has a bounded
+  backlog, so a slow caller is dropped without blocking the others; a new caller
+  joins at the live edge and waits for the next keyframe. Requires libsrt support
+  in the build.
+- `udpSrt`: `outputTarget` is `udp://host:port` or `srt://host:port` (caller by
+  default; add `?mode=listener` to listen). UDP accepts `pkt_size` (a multiple of
+  188, default `1316`), `ttl` (1-255 multicast TTL/hops), `iface` or
+  `mcast_iface` (outgoing multicast interface, as an address or Unix interface
+  name), and `localaddr` (local source IP to bind). SRT accepts `streamid`,
+  `passphrase`, `pbkeylen`, `latency` (ms) and `conntimeo` (ms). SRT requires
+  libsrt support in the build.
+- `customPipe`: `outputTarget` is an argv-style command such as
+  `python3 /path/filter.py --flag`; the muxed TS is written to its stdin in
+  1316-byte chunks. No shell is implied; use `/bin/sh -c '...'` explicitly for
+  shell syntax.
+
+Each output is live and bounded in memory. A destination that is not connected
+or falls behind resumes at the newest keyframe join point, and a crashed pipe
+program is restarted with backoff. When native SRT support is not compiled in,
+`srtServer`/`srt://` targets fall back to the FFmpeg output pipeline instead.
+`custom` remains raw FFmpeg output arguments and is not used by the internal
+engine; use `customPipe` for a native program sink.
 
 `engine` runs an HLS source (`kind: "m3u8"`) on the internal live engine, the
 same one DASH streams use, instead of per-request pass-through: it follows one

@@ -12,6 +12,7 @@
 #include "rs_m3u8.h"
 #include "rs_metrics.h"
 #include "rs_mpegts.h"
+#include "rs_tsout.h"
 #include "rs_netmatch.h"
 #include "rs_nm3u8dlre.h"
 #include "rs_panel.h"
@@ -99,6 +100,7 @@ typedef struct rs_log_clear_entry rs_log_clear_entry;
 typedef struct rs_direct_client rs_direct_client;
 typedef struct rs_ts_client rs_ts_client;
 typedef struct rs_ts_session rs_ts_session;
+typedef struct rs_ts_retired rs_ts_retired;
 
 // Provider webhook configuration is copied out of the mutable state DOM into
 // this small immutable-under-lock cache. Live workers can therefore route an
@@ -218,7 +220,8 @@ struct restream_server {
     rs_live *live;          // background DASH->HLS engines, one per running stream
     rs_direct_client *direct_head;  // open fMP4 byte-tail viewers
     rs_ts_client *ts_head;          // open muxed-MPEG-TS viewers
-    rs_ts_session *ts_sessions;     // one mux per stream with .ts viewers on it
+    rs_ts_session *ts_sessions;     // one mux per stream with .ts viewers/outputs on it
+    rs_ts_retired *tsout_retired;   // native TS outputs stopped, awaiting worker exit
     struct rs_od_waiter *od_waiters; // viewers held while an On Demand stream starts
     size_t od_count, od_cap;
     rs_logo_cache *logo_cache;
@@ -327,6 +330,10 @@ static void live_stop_stream(restream_server_t *s, const char *stream_id);
 static int pipeline_sync_stream(restream_server_t *s, const char *stream_id,
                                 char *errbuf, size_t errbuf_len);
 static void pipeline_stop_stream(const char *stream_id);
+static int ts_output_sync_stream(restream_server_t *s, const char *stream_id,
+                                 char *errbuf, size_t errbuf_len);
+static void ts_output_stop_stream(restream_server_t *s, const char *stream_id);
+static void tsout_reap(restream_server_t *s, bool all);
 static void live_sync_all(restream_server_t *s);
 static void provider_maintenance(restream_server_t *s);
 // On Demand streams; see on_demand_intercept.
@@ -347,6 +354,21 @@ static bool stream_uses_engine(const rs_json *stream) {
     const char *input = rs_json_obj_str(stream, "inputMode", "internal");
     return (!strcmp(kind, "mpd") && !strcmp(input, "internal")) ||
            (!strcmp(kind, "m3u8") && !strcmp(input, "engine"));
+}
+
+// Outputs the internal engine drives natively. hls and customPipe always belong
+// to the engine when the stream itself does (customPipe is a program fed the
+// muxed TS, not an FFmpeg command line). SRT Server and UDP/SRT are native when
+// their target parses and, for SRT, this build has libsrt; otherwise they keep
+// the existing FFmpeg supervisor fallback.
+static bool stream_engine_owns_output(const rs_json *stream) {
+    const char *output = rs_json_obj_str(stream, "outputMode", "hls");
+    if (!strcmp(output, "hls") || !strcmp(output, "customPipe")) return true;
+    if (!strcmp(output, "srtServer") || !strcmp(output, "udpSrt")) {
+        const char *target = rs_json_obj_str(stream, "outputTarget", "");
+        return rs_tsout_probe(output, target, NULL, 0) == 0;
+    }
+    return false;
 }
 struct rs_seg_entry;
 static void seg_cache_complete(restream_server_t *server, rs_pending_job *fetch);
@@ -2661,6 +2683,7 @@ static void maintenance_tick(void *arg) {
     // Doing it here rather than in the stop handler is what makes Stop return
     // instantly instead of waiting for an in-flight segment download.
     rs_live_reap(s->live);
+    tsout_reap(s, false);
     file_gate_report(s);
     // A proxy added to a provider gets measured without anyone opening the
     // server view; the tester ignores proxies it already knows.
@@ -8559,6 +8582,7 @@ static bool stream_needs_pipeline(const rs_json *stream) {
     if (!stream || rs_json_obj_bool(stream, "directSource", false)) return false;
     const char *input = rs_json_obj_str(stream, "inputMode", "internal");
     const char *output = rs_json_obj_str(stream, "outputMode", "hls");
+    if (stream_uses_engine(stream) && stream_engine_owns_output(stream)) return false;
     if (!strcmp(input, "engine")) return strcmp(output, "hls") != 0;
     return strcmp(input, "internal") != 0 || strcmp(output, "hls") != 0;
 }
@@ -8584,6 +8608,11 @@ static int pipeline_sync_stream(restream_server_t *s, const char *stream_id,
 
     const char *input = rs_json_obj_str(stream, "inputMode", "internal");
     const char *output = rs_json_obj_str(stream, "outputMode", "hls");
+    if (!strcmp(output, "customPipe")) {
+        snprintf(errbuf, errbuf_len, "Custom TS pipe output requires an internal-engine source "
+                                    "(DASH internal input or HLS engine input).");
+        return -1;
+    }
     bool buffered = strcmp(input, "hlsBuffered") == 0;
     if (buffered && (strcmp(rs_json_obj_str(stream, "kind", ""), "m3u8") || strcmp(output, "hls"))) {
         snprintf(errbuf, errbuf_len, "Buffered HLS requires an HLS source and HLS output.");
@@ -8788,11 +8817,12 @@ static int live_sync_stream(restream_server_t *s, const char *stream_id) {
     if (!stream) return -1;
     bool eligible = !rs_json_obj_bool(stream, "directSource", false)
         && stream_uses_engine(stream)
-        && strcmp(rs_json_obj_str(stream, "outputMode", "hls"), "hls") == 0
+        && stream_engine_owns_output(stream)
         && strcmp(rs_json_obj_str(stream, "status", "stopped"), "running") == 0;
     if (!eligible) {
         // Editing a running stream to another pipeline must not leave the old
         // MPD engine downloading invisibly under the previous configuration.
+        ts_output_stop_stream(s, stream_id);
         if (rs_live_is_running(s->live, stream_id)) rs_live_stop(s->live, stream_id);
         return 0;
     }
@@ -8916,6 +8946,14 @@ static int live_sync_stream(restream_server_t *s, const char *stream_id) {
     }
     int rc = rs_live_start(s->live, stream_id, &cfg);
     free(live_reps);
+    if (rc == 0) {
+        char out_err[256] = {0};
+        if (ts_output_sync_stream(s, stream_id, out_err, sizeof(out_err)) != 0) {
+            log_record(s, stream_id, "error", "tsOutput", NULL, 0, -1,
+                       out_err[0] ? out_err : "could not start the native TS output");
+            rc = -1;
+        }
+    }
     if (rc != 0) {
         log_record(s, stream_id, "error", "liveStart", src, 0, -1,
                    "could not start the live DASH engine");
@@ -8942,8 +8980,9 @@ static int live_sync_stream(restream_server_t *s, const char *stream_id) {
 }
 
 static void live_stop_stream(restream_server_t *s, const char *stream_id) {
-    if (!s || !s->live || !stream_id) return;
-    if (!rs_live_is_running(s->live, stream_id)) return;
+    if (!s || !stream_id) return;
+    ts_output_stop_stream(s, stream_id);
+    if (!s->live || !rs_live_is_running(s->live, stream_id)) return;
     char *status = rs_live_status_line(s->live, stream_id);
     log_record(s, stream_id, "info", "liveStop", NULL, 0, -1,
                status ? status : "engine stopping");
@@ -9737,10 +9776,25 @@ typedef struct rs_direct_client {
 #define RS_TS_HLS_WAIT_S 30.0     // how long a first playlist request is held
 #define RS_TS_HLS_ALIVE_S 15.0    // a TS-HLS player counts as a viewer this long after a request
 
+typedef struct rs_ts_retired {
+    struct rs_ts_retired *next;
+    rs_tsout *out;
+} rs_ts_retired;
+
 typedef struct rs_ts_session {
     struct rs_ts_session *next;
     char *stream_id;
     rs_ts_mux *mux;
+    // Native TS output (SRT/UDP/custom pipe), when this stream has one. It
+    // consumes the shared ring like a viewer but keeps the session alive
+    // without any HTTP viewer and re-seats itself at the newest join point
+    // whenever its destination connects or falls behind.
+    rs_tsout *out;
+    char *out_mode;
+    char *out_target;
+    uint64_t out_gen;
+    uint64_t out_pos;
+    bool out_seated;
     bool bound;             // every rendition's init has been handed to the mux
     size_t ntracks;
     struct {
@@ -9813,6 +9867,8 @@ static void ts_session_free(rs_ts_session *s) {
     if (!s) return;
     for (int i = 0; i < s->nhls_wait; i++) free(s->hls_wait[i].key);
     rs_ts_mux_destroy(s->mux);
+    rs_free(s->out_mode);
+    rs_free(s->out_target);
     rs_free(s->stream_id);
     free(s->ring);
     free(s);
@@ -9851,6 +9907,114 @@ static rs_ts_session *ts_session_find(restream_server_t *s, const char *stream_i
     return NULL;
 }
 
+static rs_ts_session *ts_session_open(restream_server_t *s, const char *stream_id);
+
+static void tsout_retire(restream_server_t *s, rs_tsout *out) {
+    if (!out) return;
+    rs_tsout_stop(out);
+    rs_ts_retired *r = s ? (rs_ts_retired *)calloc(1, sizeof(*r)) : NULL;
+    if (!r) {
+        rs_tsout_destroy(out);
+        return;
+    }
+    r->out = out;
+    r->next = s->tsout_retired;
+    s->tsout_retired = r;
+}
+
+static void tsout_reap(restream_server_t *s, bool all) {
+    if (!s) return;
+    rs_ts_retired **pp = &s->tsout_retired;
+    while (*pp) {
+        rs_ts_retired *r = *pp;
+        if (all || rs_tsout_finished(r->out)) {
+            *pp = r->next;
+            rs_tsout_destroy(r->out);
+            free(r);
+        } else {
+            pp = &r->next;
+        }
+    }
+}
+
+static void ts_output_detach(restream_server_t *s, rs_ts_session *sess) {
+    if (!sess || !sess->out) return;
+    rs_tsout *out = sess->out;
+    sess->out = NULL;
+    rs_free(sess->out_mode);
+    rs_free(sess->out_target);
+    sess->out_mode = NULL;
+    sess->out_target = NULL;
+    sess->out_gen = 0;
+    sess->out_pos = 0;
+    sess->out_seated = false;
+    tsout_retire(s, out);
+}
+
+static void tsout_log_cb(void *ctx, const char *stream_id, const char *level,
+                         const char *event, const char *message) {
+    restream_server_t *s = (restream_server_t *)ctx;
+    if (s) log_record(s, stream_id, level, event, NULL, 0, -1, message);
+}
+
+static int ts_output_sync_stream(restream_server_t *s, const char *stream_id,
+                                 char *errbuf, size_t errbuf_len) {
+    if (!s || !stream_id || !stream_id[0]) return -1;
+    const rs_json *stream = rs_panel_find_stream(&s->state, stream_id);
+    if (!stream) return -1;
+    const char *mode = rs_json_obj_str(stream, "outputMode", "hls");
+    const char *target = rs_json_obj_str(stream, "outputTarget", "");
+    bool wanted = !rs_json_obj_bool(stream, "directSource", false)
+        && stream_uses_engine(stream)
+        && strcmp(mode, "hls") != 0
+        && stream_engine_owns_output(stream);
+    rs_ts_session *sess = ts_session_find(s, stream_id);
+    if (!wanted) {
+        if (sess) ts_output_detach(s, sess);
+        return 0;
+    }
+    if (sess && sess->out && sess->out_mode && sess->out_target &&
+        !strcmp(sess->out_mode, mode) && !strcmp(sess->out_target, target))
+        return 0;
+    if (!sess) sess = ts_session_open(s, stream_id);
+    if (!sess) {
+        if (errbuf && errbuf_len) snprintf(errbuf, errbuf_len, "out of memory creating the TS output session");
+        return -1;
+    }
+    if (sess->out) ts_output_detach(s, sess);
+    char err[256] = {0};
+    rs_tsout *out = rs_tsout_create(stream_id, mode, target, tsout_log_cb, s, err, sizeof(err));
+    if (!out) {
+        if (errbuf && errbuf_len) snprintf(errbuf, errbuf_len, "%s", err[0] ? err : "invalid TS output settings");
+        return -1;
+    }
+    if (rs_tsout_start(out, err, sizeof(err)) != 0) {
+        rs_tsout_destroy(out);
+        if (errbuf && errbuf_len) snprintf(errbuf, errbuf_len, "%s", err[0] ? err : "could not start the TS output");
+        return -1;
+    }
+    sess->out = out;
+    sess->out_mode = rs_strdup(mode);
+    sess->out_target = rs_strdup(target);
+    sess->out_gen = 0;
+    sess->out_pos = 0;
+    sess->out_seated = false;
+    if (!sess->out_mode || !sess->out_target) {
+        ts_output_detach(s, sess);
+        if (errbuf && errbuf_len) snprintf(errbuf, errbuf_len, "out of memory");
+        return -1;
+    }
+    log_recordf(s, stream_id, "info", "tsOutput", NULL, 0, -1,
+                "native MPEG-TS output configured: %s", mode);
+    return 0;
+}
+
+static void ts_output_stop_stream(restream_server_t *s, const char *stream_id) {
+    if (!s || !stream_id) return;
+    rs_ts_session *sess = ts_session_find(s, stream_id);
+    if (sess) ts_output_detach(s, sess);
+}
+
 static rs_ts_session *ts_session_open(restream_server_t *s, const char *stream_id) {
     rs_ts_session *sess = ts_session_find(s, stream_id);
     if (sess) return sess;
@@ -9874,6 +10038,7 @@ static void ts_session_close(restream_server_t *s, const char *stream_id) {
         if (strcmp((*pp)->stream_id, stream_id) == 0) {
             rs_ts_session *dead = *pp;
             *pp = dead->next;
+            ts_output_detach(s, dead);
             // Players still waiting for a first TS-HLS playlist get an answer.
             for (int i = 0; i < dead->nhls_wait; i++) {
                 struct mg_connection *c = conn_by_id(s, dead->hls_wait[i].conn_id);
@@ -10065,6 +10230,7 @@ static bool ts_session_rebuild(restream_server_t *server, rs_ts_session *sess,
     memset(sess->tracks, 0, sizeof(sess->tracks));
     sess->ring_base += sess->ring_len;
     sess->ring_len = 0;
+    sess->out_seated = false;
     // Keep TS-HLS sequence numbers moving forward across the rebuild — a player
     // that saw a number reused would skip the new media as already played —
     // and flag the first new segment as a discontinuity (new PTS timeline).
@@ -10154,6 +10320,48 @@ static void ts_session_pump(restream_server_t *server, rs_ts_session *sess) {
     rs_free(out);
 }
 
+// Feeds a native TS output from the shared mux ring. It behaves like a viewer
+// except that it never blocks the event loop: rs_tsout_push copies into the
+// output's bounded queue and returns false when the destination is not ready or
+// the queue overflowed, in which case the next ready tick re-seats at the
+// newest keyframe join point.
+static void ts_output_pump(restream_server_t *s, rs_ts_session *sess) {
+    (void)s;
+    rs_tsout *out = sess->out;
+    if (!out) return;
+    if (!rs_tsout_ready(out)) {
+        sess->out_seated = false;
+        return;
+    }
+    uint64_t gen = rs_tsout_generation(out);
+    bool reseat = !sess->out_seated || sess->out_gen != gen || sess->out_pos < sess->ring_base;
+    if (reseat) {
+        if (sess->njoins > 0) {
+            sess->out_pos = sess->joins[sess->njoins - 1];
+        } else if (sess->ring_len == 0) {
+            // Before the first muxed bytes arrive the start of the ring is the
+            // PAT/PMT + keyframe, so sending from here keeps the stream joinable.
+            sess->out_pos = sess->ring_base;
+        } else {
+            // Bytes are present but no keyframe has been seen yet. Wait rather
+            // than starting a receiver in the middle of a GOP.
+            sess->out_seated = false;
+            return;
+        }
+        sess->out_gen = gen;
+        sess->out_seated = true;
+    }
+
+    uint64_t head = sess->ring_base + sess->ring_len;
+    if (sess->out_pos >= head) return;
+    size_t offset = (size_t)(sess->out_pos - sess->ring_base);
+    size_t avail = sess->ring_len - offset;
+    if (rs_tsout_push(out, sess->ring + offset, avail))
+        sess->out_pos += avail;
+    else
+        sess->out_seated = false;
+}
+
 // Moves bytes to one fMP4 tail viewer. Returns false if the viewer should be
 // dropped.
 static bool direct_client_pump(restream_server_t *server, rs_direct_client *d,
@@ -10234,7 +10442,7 @@ static void pump_direct_links(void *arg) {
         rs_ts_session *next = sess->next;
         if (!rs_live_is_running(s->live, sess->stream_id)) {
             ts_session_close(s, sess->stream_id);
-        } else if (sess->viewers > 0 || sess->nhls_wait > 0 ||
+        } else if (sess->viewers > 0 || sess->nhls_wait > 0 || sess->out != NULL ||
                    (double)mg_millis() / 1000.0 - sess->hls_seen < RS_TS_HLS_ALIVE_S) {
             sess->idle_pumps = 0;
         } else if (++sess->idle_pumps > RS_TS_LINGER_TICKS) {
@@ -10244,6 +10452,7 @@ static void pump_direct_links(void *arg) {
     }
     for (rs_ts_session *sess = s->ts_sessions; sess; sess = sess->next) {
         ts_session_pump(s, sess);
+        ts_output_pump(s, sess);
         ts_hls_answer_waiters(s, sess);
     }
 
@@ -11673,8 +11882,10 @@ void restream_server_destroy(restream_server_t* server) {
         while (server->ts_sessions) {
             rs_ts_session *s = server->ts_sessions;
             server->ts_sessions = s->next;
+            ts_output_detach(server, s);
             ts_session_free(s);
         }
+        tsout_reap(server, true);
         // Stops and joins every worker first: they hold a pointer to this
         // server as their log sink, so nothing else may be torn down while one
         // is still running.
