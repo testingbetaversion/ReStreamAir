@@ -398,6 +398,7 @@
               <label id="pipeCommandField" class="hidden">Program command<span class="field-hint">Executable plus quoted arguments. Blank uses the provider Pipe command. Its stdout is the media input. No shell is implied; use <code>/bin/sh -c '…'</code> explicitly for shell pipelines.</span><input name="pipeCommand" placeholder="streamlink --stdout https://example/live best"></label>
               <label id="outputTargetField" class="hidden">Output target<span class="field-hint" id="outputTargetHint"></span><input name="outputTarget"></label>
               <label id="tsOutputsField">Additional MPEG-TS outputs<span class="field-hint">Internal engine only — one per line: <code>udpSrt udp://host:port</code>, <code>srtServer 9000</code>, or <code>customPipe command args</code>. These run alongside the selection above.</span><textarea name="tsOutputs" rows="3" placeholder="udpSrt udp://239.1.2.3:1234?ttl=4&#10;srtServer 9000"></textarea></label>
+              <label class="check"><input name="copySubtitles" type="checkbox"> Copy DVB/teletext subtitles into TS output<span class="field-hint">FFmpeg TS-copy outputs only: add <code>-map 0:s?</code> for ambiguous MPEG-TS sources such as HLS playlists backed by TS segments or a program pipe. Ignored by the internal engine, which consumes fMP4/DASH and has no DVB PES to carry.</span></label>
               <div id="ffmpegNotice" class="field-hint hidden"></div>
               <div id="ffmpegCapsNotice" class="field-hint warn hidden"></div>
               <div id="ffmpegInstallRow" class="actions hidden">

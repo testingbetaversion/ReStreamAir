@@ -853,6 +853,30 @@ static void test_ffargs_subtitles(void) {
         check(name, mapped == cases[i].expect);
         rs_ffargs_command_dispose(&cmd);
     }
+    // An ambiguous source (HLS playlist or program pipe carrying MPEG-TS) can
+    // opt in explicitly to the optional subtitle map; without the flag the
+    // old URL-based rule stays unchanged.
+    rs_ffargs_inputs in;
+    memset(&in, 0, sizeof(in));
+    in.source_url = "https://origin.example.com/live/stream.m3u8";
+    in.kind = "m3u8";
+    in.input_mode = "ffmpegResident";
+    in.output_mode = "srtServer";
+    in.output_target = "9100";
+    in.temp_dir = "/tmp/restreamair-fixture";
+    in.output_playlist = "/tmp/restreamair-fixture/live.m3u8";
+    in.playlist_segments = 6;
+    in.segment_seconds = 4;
+    in.copy_subtitles = true;
+    rs_ffargs_command cmd;
+    if (rs_ffargs_build(&in, &cmd) != 0) fail("ffargs/subtitles-force-build", "build failed");
+    else {
+        bool mapped = false;
+        for (size_t j = 0; j + 1 < cmd.argc; j++)
+            if (strcmp(cmd.argv[j], "-map") == 0 && strcmp(cmd.argv[j + 1], "0:s?") == 0) mapped = true;
+        check("ffargs/subtitles-explicit-copy", mapped);
+        rs_ffargs_command_dispose(&cmd);
+    }
 }
 
 // --- JSON DOM ---------------------------------------------------------------

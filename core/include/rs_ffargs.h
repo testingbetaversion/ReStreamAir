@@ -51,6 +51,10 @@ typedef struct {
     bool no_network_error_reconnect;
     bool report_progress;
     bool muxed_audio;  // HLS variant CODECS advertises embedded audio
+    // Explicit DVB/teletext subtitle copy for a TS output whose source URL is
+    // ambiguous (for example an HLS playlist backed by MPEG-TS segments, or a
+    // program pipe carrying MPEG-TS).
+    bool copy_subtitles;
 } rs_ffargs_inputs;
 
 typedef struct {

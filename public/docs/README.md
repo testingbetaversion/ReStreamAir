@@ -137,7 +137,7 @@ after the first resolved HLS URL, retaining alternatives completed within a
 one-second grace period. Install both Python files together. Use `fast=0` in
 stream script parameters to wait for all players and retain the full CDN list.
 
-FFmpeg modes run a supervised resident process for inputs or outputs that need it. Program-pipe mode runs a producer and sends its stdout to FFmpeg. The command is argv-based; shell syntax only works when you explicitly invoke a shell.
+FFmpeg modes run a supervised resident process for inputs or outputs that need it. Program-pipe mode runs a producer and sends its stdout to FFmpeg. The command is argv-based; shell syntax only works when you explicitly invoke a shell. For MPEG-TS-copy outputs where the source URL does not reveal the container (for example an HLS playlist backed by TS segments, or a program pipe carrying TS), enable **Copy DVB/teletext subtitles into TS output** (`copySubtitles`) to add `-map 0:s?` so DVB subtitle and teletext PES streams are preserved without transcoding. The internal remuxer consumes fMP4/DASH and carries no DVB subtitle PES; HLS TS pass-through already leaves subtitle PES untouched.
 
 Some modes shown by the panel are reserved but not fully wired. In particular, N_m3u8DL-RE resident integration remains unimplemented; custom FFmpeg outputs still require FFmpeg.
 

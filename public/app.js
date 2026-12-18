@@ -1298,6 +1298,7 @@ function renderEditor() {
     .map((entry) => typeof entry === "string" ? entry : `${entry.mode || ""} ${entry.target || ""}`.trim())
     .filter(Boolean)
     .join("\n");
+  form.elements.copySubtitles.checked = Boolean(stream.copySubtitles);
   form.elements.pipeCommand.value = stream.pipeCommand || "";
   if (form.elements.nm3u8dlreParams) {
     form.elements.nm3u8dlreParams.value = stream.nm3u8dlreParams || "";
@@ -1454,6 +1455,7 @@ function streamPayload() {
       const match = line.match(/^(\S+)\s+(.+)$/);
       return match ? { mode: match[1], target: match[2].trim() } : { mode: line, target: "" };
     }).filter((entry) => entry.target),
+    copySubtitles: form.elements.copySubtitles.checked,
     pipeCommand: form.elements.pipeCommand.value,
     nm3u8dlreParams: form.elements.nm3u8dlreParams?.value || "",
     sessionManifest: form.elements.sessionManifest.checked,

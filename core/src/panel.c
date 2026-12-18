@@ -258,6 +258,7 @@ static rs_json *stream_build(const rs_json *body, const char *id) {
     rs_json_obj_set_str(s, "outputMode", output_ok ? output_mode : "hls");
     rs_json_obj_set_str(s, "outputTarget", rs_json_obj_str(body, "outputTarget", ""));
     rs_json_obj_set(s, "tsOutputs", normalize_ts_outputs(rs_json_obj_get(body, "tsOutputs")));
+    rs_json_obj_set_bool(s, "copySubtitles", rs_json_obj_bool(body, "copySubtitles", false));
     rs_json_obj_set_str(s, "pipeCommand", rs_json_obj_str(body, "pipeCommand", ""));
 
     // cdnUrls: an array of strings or a newline-separated string, keeping only

@@ -478,6 +478,7 @@ across PUT; it is not writable through the ordinary editor route.
 | `inputMode` | `internal` default, `engine`, `hlsBuffered`, `ffmpegResident`, `ffmpegTsHls`, `ffmpegMultiTsHls`, `ffmpegFmp4Hls`, `pipe`, `nm3u8dlre`. |
 | `outputMode`, `outputTarget` | `hls` default, `srtServer`, `udpSrt`, `customPipe`, `custom`; destination string `""`. See below for the native internal-engine outputs and FFmpeg fallback. |
 | `tsOutputs` | Array of extra native TS outputs, `[]`. Entries are `{"mode":"udpSrt"\|"srtServer"\|"customPipe","target":"..."}` or argv-like strings `"mode target"`; normalized to objects. They run alongside `outputMode`/`outputTarget` on internal-engine streams (max 32 total). |
+| `copySubtitles` | Boolean, `false`. FFmpeg TS-copy outputs (`srtServer`/`udpSrt`) add `-map 0:s?` even when the source URL is ambiguous, for HLS playlists or program pipes carrying MPEG-TS with DVB subtitles/teletext. Only use when the embedded subtitle codecs can travel in MPEG-TS; ignored by the internal engine. |
 | `pipeCommand`, `nm3u8dlreParams` | Strings, `""`; argv-style command / external-tool options. |
 | `cdnUrls` | HTTP(S) URL string array, `[]`. Invalid entries are dropped. |
 | `cdnHeaders` | Session output: per-CDN manifest/media headers keyed by manifest URL. Populated by the manifest script; preserved on editor saves. |

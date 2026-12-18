@@ -8766,6 +8766,7 @@ static int pipeline_sync_stream(restream_server_t *s, const char *stream_id,
     in.no_network_error_reconnect = !ffmpeg_has_network_error_reconnect(ffmpeg);
     in.report_progress = true;
     in.muxed_audio = muxed_audio;
+    in.copy_subtitles = rs_json_obj_bool(stream, "copySubtitles", false);
 
     rs_ffargs_command cmd;
     memset(&cmd, 0, sizeof(cmd));

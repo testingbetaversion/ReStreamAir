@@ -382,7 +382,7 @@ int rs_ffargs_build(const rs_ffargs_inputs *in, rs_ffargs_command *out) {
     // the video, which would mean transcoding a pipeline that is copy-only by
     // design.
     bool ts_output = str_equal(in->output_mode, "srtServer") || str_equal(in->output_mode, "udpSrt");
-    if (ts_output && source_is_mpegts(source)) {
+    if (ts_output && (source_is_mpegts(source) || in->copy_subtitles)) {
         rs_strv_push(&args, "-map");
         rs_strv_push(&args, "0:s?");
     }
