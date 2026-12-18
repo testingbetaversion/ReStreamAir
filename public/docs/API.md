@@ -459,7 +459,7 @@ across PUT; it is not writable through the ordinary editor route.
 | Stream fields | Type / default / limits |
 |---|---|
 | `name`, `url`, `logo`, `tvgId` | Strings; name and URL rules above. Others `""`. Blank `tvgId` uses stream ID in playlists/XMLTV. |
-| `kind` | `mpd` (default) or `m3u8`. Probe first to detect the source. |
+| `kind` | `mpd` (default, covers DASH MPD and Smooth Streaming `SmoothStreamingMedia` manifests) or `m3u8`. Probe first to detect the source. |
 | `representation`, `period` | Strings, `""`; selected DASH representation and period. |
 | `representations`, `representationOrder` | String arrays, `[]`; selected representations and their order. |
 | `representationMeta` | Object, `{}`; representation metadata indexed by ID. |
@@ -531,6 +531,13 @@ engine; use `customPipe` for a native program sink.
 stream with `outputMode: "hls"` can feed a UDP multicast target, an SRT listener
 and a custom pipe simultaneously. All sinks share the same muxed TS stream and
 each has its own reconnect/keyframe cursor and bounded queue.
+
+Smooth Streaming manifests (`SmoothStreamingMedia`) are accepted on the
+internal engine with `kind: "mpd"`. The adapter synthesizes H.264/AAC
+initialization from `CodecPrivateData`, expands PIFF `StreamIndex`/`c` chunks to
+the engine's segment plan, and the fragment parser reads PIFF `tfxd` timestamps
+alongside `tfdt`. PlayReady `ProtectionHeader` CDM licensing is not built in;
+supply clear keys through the existing key script flow.
 
 `engine` runs an HLS source (`kind: "m3u8"`) on the internal live engine, the
 same one DASH streams use, instead of per-request pass-through: it follows one

@@ -83,14 +83,18 @@ uint64_t rs_audio_base_decode_time(const uint8_t *data, size_t len) {
     rs_box_info moof, traf, tfdt;
     if (!find_box(data, 0, len, "moof", &moof)) return 0;
     if (!find_box(data, moof.payload_start, moof.end, "traf", &traf)) return 0;
-    if (!find_box(data, traf.payload_start, traf.end, "tfdt", &tfdt)) return 0;
-    
+    bool piff = false;
+    if (!find_box(data, traf.payload_start, traf.end, "tfdt", &tfdt)) {
+        if (!find_box(data, traf.payload_start, traf.end, "tfxd", &tfdt)) return 0;
+        piff = true;
+    }
     size_t ps = tfdt.payload_start;
     if (ps >= len) return 0;
     uint8_t version = data[ps];
     size_t offset = ps + 4;
-    
-    if (version == 1) {
+    if (piff && version == 1) {
+        if (offset + 8 <= len) return read_u64(data + offset);
+    } else if (version == 1) {
         if (offset + 8 <= len) return read_u64(data + offset);
     } else {
         if (offset + 4 <= len) return (uint64_t)read_u32(data + offset);

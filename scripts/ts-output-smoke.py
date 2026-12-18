@@ -77,6 +77,89 @@ def build_frag(track_id, base_time, nsamp, duration, payload_len, key):
     return moof + box(b"mdat", bytes(mdat_body))
 
 
+def build_piff_frag(track_id, base_time, nsamp, duration, payload_len, key):
+    mfhd = box(b"mfhd", u32(0, 1))
+    tfhd = box(b"tfhd", u32(0x020000, track_id))
+    tfxd = box(b"tfxd", bytes([1, 0, 0, 0]) + struct.pack(">Q", base_time) +
+               struct.pack(">Q", duration * nsamp))
+    trun_body = bytearray(u32(0x000705, nsamp, 0, 0x02000000 if key else 0x01010000))
+    for s in range(nsamp):
+        trun_body += u32(duration, payload_len + 4,
+                         0x02000000 if s == 0 and key else 0x01010000)
+    def moof_with(offset):
+        body = bytearray(trun_body)
+        body[8:12] = u32(offset)
+        return box(b"moof", mfhd + box(b"traf", tfhd + tfxd + box(b"trun", bytes(body))))
+    moof = moof_with(0)
+    moof = moof_with(len(moof) + 8)
+    mdat_body = bytearray()
+    for s in range(nsamp):
+        mdat_body += u32(payload_len)
+        mdat_body.append(0x65 if s == 0 and key else 0x41)
+        for i in range(1, payload_len):
+            mdat_body.append((s + i) & 0xFF)
+    return moof + box(b"mdat", bytes(mdat_body))
+
+
+class SmoothOrigin:
+    """Tiny live Smooth Streaming/PIFF origin for the internal engine."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            path = self.path.split("?", 1)[0]
+            if path.endswith("Manifest"):
+                tick = int(time.monotonic())
+                vt, at = tick * 10000000, tick * 48000
+                body = (
+                    '<SmoothStreamingMedia MajorVersion="2" MinorVersion="2" IsLive="TRUE" '
+                    'Duration="0" LookAheadFragmentCount="2" DvrWindowLength="0">'
+                    '<StreamIndex Type="video" Name="video" Chunks="0" TimeScale="10000000" '
+                    'Url="QualityLevels({bitrate})/Fragments(video={start time})">'
+                    '<QualityLevel Index="0" Bitrate="1000000" FourCC="H264" MaxWidth="640" '
+                    'MaxHeight="360" CodecPrivateData="000000016764001E0000000168EE3C"/>'
+                    f'<c t="{vt}" d="10000000" r="1"/></StreamIndex>'
+                    '<StreamIndex Type="audio" Name="audio" Chunks="0" TimeScale="48000" '
+                    'Url="QualityLevels({bitrate})/Fragments(audio={start time})">'
+                    '<QualityLevel Index="0" Bitrate="128000" FourCC="AAC" SamplingRate="48000" '
+                    'Channels="2" CodecPrivateData="1190"/>'
+                    f'<c t="{at}" d="48000" r="1"/></StreamIndex></SmoothStreamingMedia>').encode()
+                ctype = "application/vnd.ms-sstr+xml"
+            elif "/Fragments(video=" in path or "/Fragments(audio=" in path:
+                video = "/Fragments(video=" in path
+                try:
+                    t = int(path.split("=", 1)[1].rstrip(")"))
+                except ValueError:
+                    self.send_error(404)
+                    return
+                body = build_piff_frag(1, t, 2, 5000000 if video else 24000, 64 if video else 32, True)
+                ctype = "video/mp4" if video else "audio/mp4"
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    def __init__(self):
+        self.port = api.free_port()
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", self.port), self.Handler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
+
+
 class DashOrigin(api.HLSOrigin):
     """Serves a live MPD whose timeline advances once a second."""
 
@@ -135,7 +218,7 @@ def ts_ok(data):
         data[i] == 0x47 for i in range(0, len(data), 188))
 
 
-def add_stream(client, base, name, mode, target, extra=None):
+def add_stream(client, base, name, mode, target, extra=None, url_path="/live.mpd"):
     status, state, _ = client.json("POST", "/api/providers", {"name": name})
     assert status == 200, state
     provider = next(p for p in state["providers"] if p["name"] == name)
@@ -147,7 +230,7 @@ def add_stream(client, base, name, mode, target, extra=None):
     }
     status, state, _ = client.json("PUT", route, {"name": name, "options": options})
     assert status == 200, state
-    body = {"name": "Out", "kind": "mpd", "url": base + "/live.mpd", "inputMode": "internal",
+    body = {"name": "Out", "kind": "mpd", "url": base + url_path, "inputMode": "internal",
             "outputMode": mode, "outputTarget": target, "parallelDownloads": 2}
     if extra:
         body.update(extra)
@@ -296,6 +379,35 @@ def test_pipe(client, base, workdir):
     print("PASS: native custom TS pipe without FFmpeg (argv command fed on stdin)", flush=True)
 
 
+def test_smooth(client, workdir):
+    with SmoothOrigin() as origin:
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.bind(("127.0.0.1", 0))
+        udp.settimeout(0.5)
+        port = udp.getsockname()[1]
+        base = f"http://127.0.0.1:{origin.port}"
+        sid = add_stream(client, base, "Smooth TS", "udpSrt", f"udp://127.0.0.1:{port}",
+                         url_path="/Manifest")
+        status, _, _ = client.json("POST", f"/api/streams/{sid}/start", {})
+        assert status == 200
+        packets = []
+        until = time.time() + 12
+        while time.time() < until and sum(len(p) for p in packets) < 1316 * 4:
+            try:
+                packets.append(udp.recvfrom(65535)[0])
+            except socket.timeout:
+                pass
+        assert packets and all(len(p) == 1316 and p[0] == 0x47 for p in packets)
+        assert ts_ok(b"".join(packets))
+        entries = logs(client, sid)
+        assert any(e["event"] == "tsOutputReady" for e in entries)
+        assert not any(e["event"] == "ffmpegStart" for e in entries)
+        assert client.json("POST", f"/api/streams/{sid}/stop", {})[0] == 200
+        udp.close()
+        print("PASS: Smooth Streaming / PIFF input (synthesized init, tfxd timeline, live TS output)",
+              flush=True)
+
+
 def test_multi_output(client, base, workdir):
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     udp.bind(("127.0.0.1", 0))
@@ -434,6 +546,7 @@ def main():
             base = f"http://127.0.0.1:{origin.port}"
             test_udp(client, base, workdir)
             test_pipe(client, base, workdir)
+            test_smooth(client, workdir)
             test_multi_output(client, base, workdir)
             if args.srt:
                 test_srt(client, base, workdir)

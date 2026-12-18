@@ -555,6 +555,12 @@ static int push_traf(rs_ts_mux *m, ts_track *t, const uint8_t *frag, size_t frag
     mp4span tfdt;
     if (box_child(traf, "tfdt", &tfdt) && tfdt.len >= 8) {
         base_media_decode_time = tfdt.data[0] == 1 ? rd_u64(tfdt.data + 4) : rd_u32(tfdt.data + 4);
+    } else if (box_child(traf, "tfxd", &tfdt) && tfdt.len >= 8) {
+        // PIFF/Smooth Streaming uses tfxd (fragment absolute time + duration)
+        // in place of tfdt. Version 1 carries 64-bit times; version 0 32-bit.
+        uint8_t version = tfdt.data[0];
+        if (version == 1 && tfdt.len >= 20) base_media_decode_time = rd_u64(tfdt.data + 4);
+        else if (tfdt.len >= 12) base_media_decode_time = rd_u32(tfdt.data + 4);
     }
 
     // Known before the first sample goes out, so the DTS never steps back

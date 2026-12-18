@@ -114,6 +114,65 @@ static char *build_mpd(const char *text, size_t len) {
                                XML_PARSE_NOERROR | XML_PARSE_NOWARNING | XML_PARSE_RECOVER);
     if (!doc) return NULL;
     xmlNode *root = xmlDocGetRootElement(doc);
+    if (root && node_is(root, "SmoothStreamingMedia")) {
+        rs_json *reps = rs_json_new_arr();
+        const char *types[2] = {"video", "audio"};
+        const char *ids[2] = {"smooth-video", "smooth-audio"};
+        for (int t = 0; t < 2; t++) {
+            xmlNode *si = NULL;
+            for (xmlNode *c = root->children; c; c = c->next) {
+                if (!node_is(c, "StreamIndex")) continue;
+                char *ty = attr(c, "Type");
+                bool match = ty && strcasecmp(ty, types[t]) == 0;
+                free(ty);
+                if (match) { si = c; break; }
+            }
+            if (!si) continue;
+            xmlNode *best = NULL;
+            long long best_bw = -1;
+            for (xmlNode *c = si->children; c; c = c->next) {
+                if (!node_is(c, "QualityLevel")) continue;
+                char *bw = attr(c, "Bitrate");
+                long long v = bw ? strtoll(bw, NULL, 10) : 0;
+                free(bw);
+                if (!best || v > best_bw) { best = c; best_bw = v; }
+            }
+            if (!best) continue;
+            rs_json *r = rs_json_new_obj();
+            rs_json_obj_set_str(r, "id", ids[t]);
+            rs_json_obj_set_str(r, "type", types[t]);
+            char *bw = attr(best, "Bitrate");
+            if (bw) rs_json_obj_set(r, "bandwidth", rs_json_new_int(strtoll(bw, NULL, 10)));
+            else rs_json_obj_set(r, "bandwidth", rs_json_new_null());
+            free(bw);
+            char *w = attr(best, "MaxWidth"), *h = attr(best, "MaxHeight");
+            if (w) rs_json_obj_set(r, "width", rs_json_new_int(strtoll(w, NULL, 10)));
+            else rs_json_obj_set(r, "width", rs_json_new_null());
+            if (h) rs_json_obj_set(r, "height", rs_json_new_int(strtoll(h, NULL, 10)));
+            else rs_json_obj_set(r, "height", rs_json_new_null());
+            rs_json_obj_set_str(r, "codecs", t == 0 ? "avc1.64001e" : "mp4a.40.2");
+            char *lang = attr(si, "Language");
+            if (t == 1 && lang) rs_json_obj_set_str(r, "language", lang);
+            else rs_json_obj_set(r, "language", rs_json_new_null());
+            free(lang); free(w); free(h);
+            rs_json_arr_push(reps, r);
+        }
+        xmlFreeDoc(doc);
+        rs_json *out = rs_json_new_obj();
+        rs_json_obj_set_str(out, "kind", "mpd");
+        rs_json_obj_set(out, "representations", reps);
+        rs_json_obj_set(out, "protection", rs_json_new_obj());
+        rs_json *drm = rs_json_new_obj();
+        rs_json_obj_set(drm, "kids", rs_json_new_arr());
+        rs_json_obj_set(drm, "pssh", rs_json_new_arr());
+        rs_json_obj_set(drm, "psshWidevine", rs_json_new_null());
+        rs_json_obj_set(drm, "psshPlayReady", rs_json_new_null());
+        rs_json_obj_set(drm, "keyUris", rs_json_new_arr());
+        rs_json_obj_set(out, "drm", drm);
+        char *json = rs_json_serialize(out, false);
+        rs_json_free(out);
+        return json;
+    }
     if (!root || !node_is(root, "MPD")) { xmlFreeDoc(doc); return NULL; }
 
     rs_json *reps = rs_json_new_arr();

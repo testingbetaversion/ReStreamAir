@@ -78,7 +78,7 @@ Selecting multiple video qualities produces an HLS master playlist. The stream U
 
 ## Input and output modes
 
-The internal remuxer is the default and does not need FFmpeg. It supports live DASH-to-HLS and HLS passthrough, buffering, CENC clear-key decryption, and HLS AES-128 decryption.
+The internal remuxer is the default and does not need FFmpeg. It supports live DASH-to-HLS, HLS passthrough, live **Smooth Streaming** (`SmoothStreamingMedia`/PIFF: H.264 + AAC, PIFF `tfxd` timelines, synthesized init, CENC/clear-key compatible), buffering, CENC clear-key decryption, and HLS AES-128 decryption. Smooth manifests work with `kind: "mpd"`; PlayReady CDM licensing still uses the external key-script flow.
 
 For a stream running on the internal engine (DASH with the default internal
 input, or an HLS source with Internal engine input), the **Output** selector can
@@ -334,7 +334,7 @@ The manual **Build** workflow uses this reduced default set:
 | `api-smoke.py` | Real HTTP server: UI serving, login, playback authorization, keys, permissions and persistence. Once on Linux. |
 | `provider-options-smoke.py` | Provider options survive API saves and affect runtime configuration. Once on Linux. |
 | `provider-engine-smoke.py` | Real downloader/engine behavior against local sources. Once on Linux. |
-| `ts-output-smoke.py` | Native MPEG-TS fan-out: UDP push + options and custom program pipe without FFmpeg; `--srt` checks multi-caller listener and caller push via libsrt (run with libsrt in Linux CI). Once on Linux. |
+| `ts-output-smoke.py` | Native MPEG-TS fan-out: UDP push + options, custom program pipe, multi-output, Smooth/PIFF input and `--srt` multi-caller listener/caller push via libsrt (run with libsrt in Linux CI). Once on Linux. |
 | `manifest-recovery-smoke.py` | 403 CDN fallback, fresh manifests/headers, cooldown and stale-request protection. Once on Linux. |
 | `panel-playback-smoke.js` | The panel includes playback keys only on local playback links. Once on Linux. |
 | `hls-buffer-smoke.py --multi` | First viewer starts downloading; selected qualities/audio are served locally; viewers share a worker; idle stops it. Once on Linux, with FFmpeg. |

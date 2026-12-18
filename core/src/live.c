@@ -1423,10 +1423,29 @@ static void rep_load_init(live_rep *rep, const char *init_url, const cfg_snap *c
     long status = 0;
     char err[192] = {0};
     lg(st, "info", "initFetch", init_url, 0, -1, rep->rep_id);
-    int rc = st->mgr->fetch(init_url, cfg->media_proxy, cfg->media_headers, NULL,
+    int rc = -1;
+    if (!strncmp(init_url, "data:", 5)) {
+        // Smooth Streaming has no init segment on the wire; the manifest
+        // adapter synthesizes the moov and hands it over as a data: URL.
+        const char *b64 = strstr(init_url + 5, ";base64,");
+        if (b64) {
+            b64 += 8;
+            size_t cap = strlen(b64) / 4 * 3 + 4;
+            uint8_t *decoded = (uint8_t *)malloc(cap ? cap : 1);
+            size_t dlen = 0;
+            if (decoded && rs_base64_decode(b64, decoded, cap, &dlen) == 0 && dlen > 0) {
+                body = (char *)decoded; len = dlen; status = 200; rc = 0;
+            } else {
+                free(decoded);
+            }
+        }
+        if (rc != 0) snprintf(err, sizeof(err), "invalid data: init segment");
+    } else {
+        rc = st->mgr->fetch(init_url, cfg->media_proxy, cfg->media_headers, NULL,
                             cfg->downloader, cfg->dl_params, cfg->force_ipv6, cfg->rotate_proxies,
                             &body, &len, &status, NULL, NULL, NULL, err, sizeof(err),
                             30000, NULL, NULL, &cfg->source_policy);
+    }
     ingest_record(st, len);
     if (rc != 0 || !body) {
         free(body);

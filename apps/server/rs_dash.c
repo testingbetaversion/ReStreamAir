@@ -848,6 +848,318 @@ static int fetch_playlist(const char *url, const char *proxy, const char *header
     return rc;
 }
 
+// --- Microsoft Smooth Streaming (ISM/PIFF) --------------------------------
+//
+// Smooth manifests are XML (SmoothStreamingMedia) and their fragments are
+// fragmented-MP4/PIFF. The live engine's plan interface is container-shaped:
+// each plan names an init URL and media URLs with times. Smooth has no init
+// segment on the wire — clients build the moov from CodecPrivateData — so this
+// adapter synthesizes a minimal H.264/AAC init into a data: URL that the live
+// worker decodes directly. Fragments stay untouched; PIFF's tfxd timestamp is
+// handled by the fragment parsers alongside tfdt.
+
+typedef struct {
+    uint8_t *d;
+    size_t n, cap;
+} smbuf;
+
+static bool sm_reserve(smbuf *b, size_t add) {
+    if (b->n + add <= b->cap) return true;
+    size_t next = b->cap ? b->cap : 1024;
+    while (next < b->n + add) next *= 2;
+    uint8_t *grown = (uint8_t *)realloc(b->d, next);
+    if (!grown) return false;
+    b->d = grown;
+    b->cap = next;
+    return true;
+}
+
+static void sm_bytes(smbuf *b, const void *data, size_t len) {
+    if (!sm_reserve(b, len)) return;
+    memcpy(b->d + b->n, data, len);
+    b->n += len;
+}
+static void sm_u8(smbuf *b, uint8_t v) { sm_bytes(b, &v, 1); }
+static void sm_u16(smbuf *b, uint16_t v) {
+    uint8_t x[2] = {(uint8_t)(v >> 8), (uint8_t)v};
+    sm_bytes(b, x, 2);
+}
+static void sm_u32(smbuf *b, uint32_t v) {
+    uint8_t x[4] = {(uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v};
+    sm_bytes(b, x, 4);
+}
+static size_t sm_open(smbuf *b, const char type[4]) {
+    size_t at = b->n;
+    sm_u32(b, 0);
+    sm_bytes(b, type, 4);
+    return at;
+}
+static void sm_close(smbuf *b, size_t at) {
+    if (at + 4 > b->n) return;
+    uint32_t size = (uint32_t)(b->n - at);
+    b->d[at] = (uint8_t)(size >> 24);
+    b->d[at + 1] = (uint8_t)(size >> 16);
+    b->d[at + 2] = (uint8_t)(size >> 8);
+    b->d[at + 3] = (uint8_t)size;
+}
+
+static size_t smooth_hex_decode(const char *hex, uint8_t *out, size_t cap) {
+    if (!hex || !out) return 0;
+    size_t n = 0;
+    int hi = -1;
+    for (const char *p = hex; *p; p++) {
+        int v;
+        if (*p >= '0' && *p <= '9') v = *p - '0';
+        else if (*p >= 'a' && *p <= 'f') v = *p - 'a' + 10;
+        else if (*p >= 'A' && *p <= 'F') v = *p - 'A' + 10;
+        else continue;
+        if (hi < 0) hi = v;
+        else {
+            if (n < cap) out[n++] = (uint8_t)((hi << 4) | v);
+            hi = -1;
+        }
+    }
+    return n;
+}
+
+static bool smooth_nals(const uint8_t *d, size_t len, uint8_t *sps, size_t *sps_len,
+                        uint8_t *pps, size_t *pps_len) {
+    *sps_len = *pps_len = 0;
+    size_t i = 0;
+    while (i + 3 <= len) {
+        size_t start = SIZE_MAX;
+        if (i + 3 <= len && d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1) start = i + 3;
+        else if (i + 4 <= len && d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 0 && d[i + 3] == 1) start = i + 4;
+        if (start == SIZE_MAX) { i++; continue; }
+        size_t end = start;
+        while (end + 3 <= len) {
+            if (end + 4 <= len && d[end] == 0 && d[end + 1] == 0 && d[end + 2] == 0 && d[end + 3] == 1) break;
+            if (d[end] == 0 && d[end + 1] == 0 && d[end + 2] == 1) break;
+            end++;
+        }
+        if (end > len) end = len;
+        if (end > start) {
+            uint8_t type = d[start] & 0x1Fu;
+            if (type == 7 && end - start <= 256 && *sps_len == 0) {
+                memcpy(sps, d + start, end - start);
+                *sps_len = end - start;
+            } else if (type == 8 && end - start <= 256 && *pps_len == 0) {
+                memcpy(pps, d + start, end - start);
+                *pps_len = end - start;
+            }
+        }
+        i = end;
+    }
+    return *sps_len > 0 && *pps_len > 0;
+}
+
+static uint8_t *smooth_make_init(bool video, uint32_t timescale, const char *cpd_hex,
+                                 size_t *out_len) {
+    uint8_t cpd[1024], sps[256], pps[256];
+    size_t cpd_len = smooth_hex_decode(cpd_hex, cpd, sizeof(cpd));
+    size_t sps_len = 0, pps_len = 0;
+    static const uint8_t def_sps[] = {0x67, 0x64, 0x00, 0x1E};
+    static const uint8_t def_pps[] = {0x68, 0xEE, 0x3C};
+    if (video) {
+        if (!smooth_nals(cpd, cpd_len, sps, &sps_len, pps, &pps_len)) {
+            memcpy(sps, def_sps, sizeof(def_sps)); sps_len = sizeof(def_sps);
+            memcpy(pps, def_pps, sizeof(def_pps)); pps_len = sizeof(def_pps);
+        }
+    } else if (cpd_len < 2) {
+        cpd[0] = 0x11; cpd[1] = 0x90; cpd_len = 2;   // AAC-LC, 48 kHz, stereo
+    }
+    if (timescale == 0) timescale = video ? 10000000u : 48000u;
+    smbuf b = {0};
+    size_t ftyp = sm_open(&b, "ftyp"); sm_bytes(&b, "isom", 4); sm_u32(&b, 0); sm_close(&b, ftyp);
+    size_t moov = sm_open(&b, "moov");
+    size_t trak = sm_open(&b, "trak");
+    size_t tkhd = sm_open(&b, "tkhd"); sm_u32(&b, 0); sm_u32(&b, 0); sm_u32(&b, 0);
+    sm_u32(&b, 1); sm_u32(&b, 0); sm_u32(&b, 0); sm_close(&b, tkhd);
+    size_t mdia = sm_open(&b, "mdia");
+    size_t mdhd = sm_open(&b, "mdhd"); sm_u32(&b, 0); sm_u32(&b, 0); sm_u32(&b, 0);
+    sm_u32(&b, timescale); sm_u32(&b, 0); sm_u32(&b, 0); sm_close(&b, mdhd);
+    size_t minf = sm_open(&b, "minf");
+    size_t stbl = sm_open(&b, "stbl");
+    size_t stsd = sm_open(&b, "stsd"); sm_u32(&b, 0); sm_u32(&b, 1);
+    if (video) {
+        size_t avc1 = sm_open(&b, "avc1");
+        uint8_t zero78[78] = {0}; sm_bytes(&b, zero78, 6);
+        sm_u8(&b, 0); sm_u8(&b, 1); sm_bytes(&b, zero78, 70);
+        size_t avcC = sm_open(&b, "avcC");
+        sm_u8(&b, 1); sm_u8(&b, sps_len > 1 ? sps[1] : 0x64);
+        sm_u8(&b, sps_len > 2 ? sps[2] : 0); sm_u8(&b, sps_len > 3 ? sps[3] : 0x1E);
+        sm_u8(&b, 0xFF); sm_u8(&b, 0xE1); sm_u16(&b, (uint16_t)sps_len); sm_bytes(&b, sps, sps_len);
+        sm_u8(&b, 1); sm_u16(&b, (uint16_t)pps_len); sm_bytes(&b, pps, pps_len);
+        sm_close(&b, avcC); sm_close(&b, avc1);
+    } else {
+        size_t mp4a = sm_open(&b, "mp4a");
+        uint8_t z[28] = {0}; sm_bytes(&b, z, 6); sm_u8(&b, 0); sm_u8(&b, 1); sm_bytes(&b, z, 20);
+        size_t esds = sm_open(&b, "esds"); sm_u32(&b, 0);
+        sm_u8(&b, 0x03); sm_u8(&b, (uint8_t)(3 + 2 + 11 + 2 + cpd_len + (cpd_len > 127 ? 1 : 0)));
+        sm_u16(&b, 1); sm_u8(&b, 0);
+        sm_u8(&b, 0x04); sm_u8(&b, (uint8_t)(13 + 2 + cpd_len + (cpd_len > 127 ? 1 : 0)));
+        sm_u8(&b, 0x40); sm_u8(&b, 0x15);
+        uint8_t z11[11] = {0}; sm_bytes(&b, z11, 11);
+        sm_u8(&b, 0x05); sm_u8(&b, (uint8_t)cpd_len); sm_bytes(&b, cpd, cpd_len);
+        sm_close(&b, esds); sm_close(&b, mp4a);
+    }
+    sm_close(&b, stsd); sm_close(&b, stbl); sm_close(&b, minf);
+    sm_close(&b, mdia); sm_close(&b, trak); sm_close(&b, moov);
+    if (b.d == NULL) return NULL;
+    *out_len = b.n;
+    return b.d;
+}
+
+static char *smooth_data_url(const uint8_t *init, size_t len) {
+    char *b64 = rs_base64_encode(init, len);
+    if (!b64) return NULL;
+    static const char pfx[] = "data:application/octet-stream;base64,";
+    char *out = (char *)malloc(sizeof(pfx) + strlen(b64));
+    if (out) { memcpy(out, pfx, sizeof(pfx) - 1); strcpy(out + sizeof(pfx) - 1, b64); }
+    rs_free(b64);
+    return out;
+}
+
+static xmlNode *smooth_stream(xmlNode *root, const char *type) {
+    for (xmlNode *c = root->children; c; c = c->next) {
+        if (!node_is(c, "StreamIndex")) continue;
+        char *t = attr(c, "Type");
+        bool match = t && strcasecmp(t, type) == 0;
+        free(t);
+        if (match) return c;
+    }
+    return NULL;
+}
+
+static xmlNode *smooth_quality(xmlNode *si) {
+    xmlNode *best = NULL;
+    long long best_bw = -1;
+    for (xmlNode *c = si->children; c; c = c->next) {
+        if (!node_is(c, "QualityLevel")) continue;
+        char *bw = attr(c, "Bitrate");
+        long long v = bw ? strtoll(bw, NULL, 10) : 0;
+        free(bw);
+        if (!best || v > best_bw) { best = c; best_bw = v; }
+    }
+    return best;
+}
+
+static char *smooth_expand_url(const char *tmpl, const char *bitrate, const char *value,
+                               const char *kind) {
+    if (!tmpl) return NULL;
+    // Replace {bitrate}, {start time} and {start_time}; StreamIndex Type names
+    // the media segment in the fragment call (video/audio/text).
+    const char *parts[4][2] = {
+        {"{bitrate}", bitrate ? bitrate : "0"},
+        {"{start time}", value},
+        {"{start_time}", value},
+        {NULL, NULL}
+    };
+    char *cur = rs_strdup(tmpl);
+    for (size_t k = 0; cur && parts[k][0]; k++) {
+        const char *needle = parts[k][0], *rep = parts[k][1];
+        size_t nl = strlen(needle), rl = strlen(rep);
+        size_t count = 0;
+        for (const char *q = strstr(cur, needle); q; q = strstr(q + nl, needle)) count++;
+        if (!count) continue;
+        size_t old = strlen(cur);
+        char *next = (char *)malloc(old + count * (rl > nl ? rl - nl : 0) + 1);
+        if (!next) { free(cur); return NULL; }
+        char *w = next;
+        const char *r = cur;
+        for (;;) {
+            const char *q = strstr(r, needle);
+            if (!q) { strcpy(w, r); break; }
+            size_t pre = (size_t)(q - r);
+            memcpy(w, r, pre); w += pre;
+            memcpy(w, rep, rl); w += rl;
+            r = q + nl;
+        }
+        free(cur);
+        cur = next;
+    }
+    (void)kind;
+    return cur;
+}
+
+static rs_json *smooth_plan(xmlNode *si, const char *base, const char *rep_id, const char *kind,
+                            int want, const char *append_params) {
+    xmlNode *q = smooth_quality(si);
+    if (!q) return NULL;
+    char *tmpl = attr(si, "Url");
+    char *ts_s = attr(si, "TimeScale");
+    uint32_t timescale = ts_s ? (uint32_t)strtoul(ts_s, NULL, 10) : 10000000u;
+    free(ts_s);
+    char *bw = attr(q, "Bitrate");
+    char *cpd = attr(q, "CodecPrivateData");
+    char *index = attr(q, "Index");
+    size_t init_len = 0;
+    uint8_t *init = smooth_make_init(strcmp(kind, "video") == 0, timescale, cpd, &init_len);
+    free(cpd);
+    char *init_url = init ? smooth_data_url(init, init_len) : NULL;
+    free(init);
+    if (!tmpl || !init_url) { free(tmpl); free(bw); free(index); free(init_url); return NULL; }
+
+    typedef struct { uint64_t t; uint32_t d; } chunk;
+    chunk *chunks = NULL;
+    size_t nchunks = 0, cap = 0;
+    int max_chunks = want > 0 ? want + 4 : 256;
+    if (max_chunks > RS_DASH_MAX_SEGMENTS) max_chunks = RS_DASH_MAX_SEGMENTS;
+    for (xmlNode *c = si->children; c; c = c->next) {
+        if (!node_is(c, "c")) continue;
+        char *t_s = attr(c, "t"), *d_s = attr(c, "d"), *r_s = attr(c, "r");
+        uint64_t t = t_s ? strtoull(t_s, NULL, 10) : 0;
+        uint32_t d = d_s ? (uint32_t)strtoul(d_s, NULL, 10) : 0;
+        uint64_t repeats = r_s ? strtoull(r_s, NULL, 10) : 0;
+        if (d == 0) { free(t_s); free(d_s); free(r_s); continue; }
+        uint64_t total = repeats + 1;
+        uint64_t skip = total > (uint64_t)max_chunks ? total - (uint64_t)max_chunks : 0;
+        t += skip * d;
+        total -= skip;
+        if (total > (uint64_t)max_chunks) total = (uint64_t)max_chunks;
+        for (uint64_t j = 0; j < total; j++) {
+            if (nchunks == cap) {
+                size_t next = cap ? cap * 2 : 32;
+                chunk *grown = (chunk *)realloc(chunks, next * sizeof(*grown));
+                if (!grown) break;
+                chunks = grown; cap = next;
+            }
+            chunks[nchunks].t = t + j * d;
+            chunks[nchunks].d = d;
+            nchunks++;
+        }
+        free(t_s); free(d_s); free(r_s);
+    }
+    size_t keep = nchunks;
+    if (want > 0 && keep > (size_t)want) keep = (size_t)want;
+    rs_json *plan = rs_json_new_obj();
+    rs_json_obj_set_str(plan, "repId", rep_id);
+    rs_json_obj_set_str(plan, "type", kind);
+    rs_json_obj_set_int(plan, "timescale", (long long)timescale);
+    rs_json_obj_set_str(plan, "initUrl", init_url);
+    rs_json *segs = rs_json_new_arr();
+    const char *bitrate = bw && bw[0] ? bw : (index ? index : "0");
+    for (size_t i = nchunks - keep; i < nchunks; i++) {
+        char tbuf[32]; snprintf(tbuf, sizeof(tbuf), "%llu", (unsigned long long)chunks[i].t);
+        char *u = smooth_expand_url(tmpl, bitrate, tbuf, kind);
+        if (!u) continue;
+        char *abs = rs_url_resolve(base, u);
+        free(u);
+        if (!abs) continue;
+        if (append_params) { char *with = append_query(abs, append_params); free(abs); abs = with; }
+        rs_json *sg = rs_json_new_obj();
+        rs_json_obj_set_str(sg, "url", abs ? abs : "");
+        rs_json_obj_set_int(sg, "time", (long long)chunks[i].t);
+        rs_json_obj_set(sg, "duration", rs_json_new_num((double)chunks[i].d / (double)(timescale ? timescale : 1)));
+        rs_json_arr_push(segs, sg);
+        free(abs);
+    }
+    rs_json_obj_set(plan, "segments", segs);
+    free(chunks); free(tmpl); free(init_url);
+    return plan;
+}
+// (compiler dummy label removed below)
+
 // An HLS source, described the way the engine expects a DASH one: the master
 // picks one video variant and its audio track, each media playlist becomes a
 // plan, and a segment's media sequence number is its "time" (timescale 1) —
@@ -980,6 +1292,75 @@ static char *hls_describe(const char *text, const char *base, const char *proxy,
     char *json = rs_json_serialize(obj, false);
     rs_json_free(obj);
     if (!json) snprintf(errbuf, errbuf_len, "Out of memory building the HLS description.");
+    return json;
+}
+
+static char *smooth_describe(xmlDoc *doc, const char *base, const char *rep, int want,
+                             const char *append_params, char *errbuf, size_t errbuf_len) {
+    xmlNode *root = xmlDocGetRootElement(doc);
+    xmlNode *vsi = smooth_stream(root, "video");
+    xmlNode *asi = smooth_stream(root, "audio");
+    if (!vsi) { snprintf(errbuf, errbuf_len, "Smooth manifest has no video StreamIndex."); return NULL; }
+    char *live = attr(root, "IsLive");
+    bool dynamic = live && (strcasecmp(live, "TRUE") == 0 || strcmp(live, "1") == 0);
+    free(live);
+    rs_json *obj = rs_json_new_obj();
+    rs_json_obj_set_bool(obj, "dynamic", dynamic);
+    double mup = 2.0;
+    rs_json_obj_set(obj, "mup", rs_json_new_num(mup));
+    rs_json_obj_set(obj, "tsb", rs_json_new_num(0));
+    rs_json_obj_set(obj, "suggestedDelay", rs_json_new_num(0));
+    rs_json *plans = rs_json_new_arr();
+    const char *ids[2] = {"smooth-video", "smooth-audio"};
+    xmlNode *sidx[2] = {vsi, asi};
+    const char *kinds[2] = {"video", "audio"};
+    for (int r = 0; r < 2; r++) {
+        xmlNode *si = sidx[r];
+        if (!si) continue;
+        xmlNode *q = smooth_quality(si);
+        if (!q) continue;
+        char *bw = attr(q, "Bitrate");
+        char *w_s = attr(q, "MaxWidth"), *h_s = attr(q, "MaxHeight"), *four = attr(q, "FourCC");
+        char *lang = attr(si, "Language");
+        rs_json *m = rs_json_new_obj();
+        rs_json_obj_set_str(m, "id", ids[r]);
+        if (r == 0) {
+            rs_json_obj_set_str(m, "codecs", "avc1.64001e");
+            long long bandwidth = bw ? strtoll(bw, NULL, 10) : 0;
+            rs_json_obj_set_int(m, "bandwidth", bandwidth > 0 ? bandwidth : 1000000);
+            if (w_s) rs_json_obj_set_int(m, "width", strtoll(w_s, NULL, 10));
+            if (h_s) rs_json_obj_set_int(m, "height", strtoll(h_s, NULL, 10));
+            rs_json_obj_set(obj, "video", m);
+        } else {
+            rs_json_obj_set_str(m, "codecs", "mp4a.40.2");
+            rs_json_obj_set_str(m, "lang", lang && lang[0] ? lang : "en");
+            rs_json_obj_set_int(m, "bandwidth", bw ? strtoll(bw, NULL, 10) : 128000);
+            rs_json_obj_set(obj, "audio", m);
+        }
+        bool asked = !rep || !rep[0];
+        if (rep && rep[0]) {
+            for (const char *c = rep; *c;) {
+                const char *comma = strchr(c, ',');
+                size_t n = comma ? (size_t)(comma - c) : strlen(c);
+                if (n == strlen(ids[r]) && !strncmp(c, ids[r], n)) asked = true;
+                c = comma ? comma + 1 : c + n;
+            }
+        }
+        if (asked) {
+            rs_json *plan = smooth_plan(si, base, ids[r], kinds[r], want, append_params);
+            if (plan) rs_json_arr_push(plans, plan);
+        }
+        free(bw); free(w_s); free(h_s); free(four); free(lang);
+    }
+    if (!rs_json_obj_get(obj, "audio")) rs_json_obj_set(obj, "audio", rs_json_new_null());
+    rs_json_obj_set(obj, "text", rs_json_new_null());
+    rs_json_obj_set(obj, "cc", rs_json_new_arr());
+    rs_json_obj_set(obj, "plans", plans);
+    if (rs_json_arr_len(plans) > 0 && !rs_json_obj_get(obj, "plan"))
+        rs_json_obj_set(obj, "plan", rs_json_clone(rs_json_arr_at(plans, 0)));
+    char *json = rs_json_serialize(obj, false);
+    rs_json_free(obj);
+    if (!json) snprintf(errbuf, errbuf_len, "Out of memory building the Smooth Streaming description.");
     return json;
 }
 
@@ -1166,8 +1547,13 @@ char *rs_dash_describe(const char *url, const char *proxy, const char *headers,
                                 (policy && policy->legacy_dash ? XML_PARSE_RECOVER : 0));
     if (!doc) { free(xml); free(effurl); free(inherited_params); snprintf(errbuf, errbuf_len, "Could not parse the MPD."); return NULL; }
     xmlNode *root = xmlDocGetRootElement(doc);
+    if (root && node_is(root, "SmoothStreamingMedia")) {
+        char *json = smooth_describe(doc, base, rep, want, append_params, errbuf, errbuf_len);
+        xmlFreeDoc(doc);
+        free(xml); free(effurl); free(inherited_params);
+        return json;
+    }
     if (!root || !node_is(root, "MPD")) { xmlFreeDoc(doc); free(xml); free(effurl); free(inherited_params); snprintf(errbuf, errbuf_len, "Not an MPD."); return NULL; }
-
     rs_json *obj = rs_json_new_obj();
     char *mtype = attr(root, "type");
     rs_json_obj_set_bool(obj, "dynamic", mtype && strcmp(mtype, "dynamic") == 0);
