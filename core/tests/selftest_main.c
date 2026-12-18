@@ -1521,7 +1521,9 @@ static void test_panel(void) {
     rs_json *sbody = parse_json(
         "{\"name\":\"S1\",\"kind\":\"mpd\",\"url\":\"https://e.com/a.mpd\","
         "\"playlistSegments\":1,\"hlsSegmentSeconds\":999,"
-        "\"playbackDelaySeconds\":999,\"keepSegments\":999}");
+        "\"playbackDelaySeconds\":999,\"keepSegments\":999,"
+        "\"tsOutputs\":[\"udpSrt udp://127.0.0.1:1234\",\"bogus x\","
+        "\" customPipe python3 -u 'x y' \",{\"mode\":\"srtServer\",\"target\":\"9000\"}]}");
     check("panel/create-stream", rs_panel_create_stream(&st, pid, sbody, &err) == 0);
     rs_json_free(sbody);
     const rs_json *streams = rs_json_obj_get(rs_json_arr_at(providers, 0), "streams");
@@ -1533,6 +1535,18 @@ static void test_panel(void) {
           rs_json_obj_int(rs_json_arr_at(streams, 0), "playbackDelaySeconds", 0) == 120);
     check("panel/keep-ceiling",
           rs_json_obj_int(rs_json_arr_at(streams, 0), "keepSegments", 0) == 240);
+    const rs_json *tsouts = rs_json_obj_get(rs_json_arr_at(streams, 0), "tsOutputs");
+    check("panel/tsOutputs-normalized-count", rs_json_arr_len(tsouts) == 3);
+    check("panel/tsOutputs-line-mode",
+          !strcmp(rs_json_obj_str(rs_json_arr_at(tsouts, 0), "mode", ""), "udpSrt"));
+    check("panel/tsOutputs-line-target",
+          !strcmp(rs_json_obj_str(rs_json_arr_at(tsouts, 0), "target", ""),
+                  "udp://127.0.0.1:1234"));
+    check("panel/tsOutputs-custom-target",
+          !strcmp(rs_json_obj_str(rs_json_arr_at(tsouts, 1), "target", ""),
+                  "python3 -u 'x y'"));
+    check("panel/tsOutputs-object-mode",
+          !strcmp(rs_json_obj_str(rs_json_arr_at(tsouts, 2), "mode", ""), "srtServer"));
 
     // A bad URL is rejected with a 400.
     rs_json *bad = parse_json("{\"name\":\"S2\",\"url\":\"ftp://nope\"}");

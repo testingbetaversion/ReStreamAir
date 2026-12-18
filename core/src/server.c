@@ -356,14 +356,21 @@ static bool stream_uses_engine(const rs_json *stream) {
            (!strcmp(kind, "m3u8") && !strcmp(input, "engine"));
 }
 
+static bool stream_has_extra_ts_outputs(const rs_json *stream) {
+    const rs_json *extra = rs_json_obj_get(stream, "tsOutputs");
+    return extra && rs_json_type_of(extra) == RS_JSON_ARR && rs_json_arr_len(extra) > 0;
+}
+
 // Outputs the internal engine drives natively. hls and customPipe always belong
 // to the engine when the stream itself does (customPipe is a program fed the
 // muxed TS, not an FFmpeg command line). SRT Server and UDP/SRT are native when
 // their target parses and, for SRT, this build has libsrt; otherwise they keep
-// the existing FFmpeg supervisor fallback.
+// the existing FFmpeg supervisor fallback. A stream with extra tsOutputs is
+// also owned by the internal engine, since those sinks only exist there.
 static bool stream_engine_owns_output(const rs_json *stream) {
     const char *output = rs_json_obj_str(stream, "outputMode", "hls");
     if (!strcmp(output, "hls") || !strcmp(output, "customPipe")) return true;
+    if (stream_has_extra_ts_outputs(stream)) return true;
     if (!strcmp(output, "srtServer") || !strcmp(output, "udpSrt")) {
         const char *target = rs_json_obj_str(stream, "outputTarget", "");
         return rs_tsout_probe(output, target, NULL, 0) == 0;
@@ -9781,20 +9788,26 @@ typedef struct rs_ts_retired {
     rs_tsout *out;
 } rs_ts_retired;
 
+// One native TS destination attached to a stream's shared mux session.
+typedef struct rs_ts_sink {
+    struct rs_ts_sink *next;
+    rs_tsout *out;
+    char *mode;
+    char *target;
+    uint64_t generation;
+    uint64_t pos;
+    bool seated;
+} rs_ts_sink;
+
 typedef struct rs_ts_session {
     struct rs_ts_session *next;
     char *stream_id;
     rs_ts_mux *mux;
-    // Native TS output (SRT/UDP/custom pipe), when this stream has one. It
-    // consumes the shared ring like a viewer but keeps the session alive
-    // without any HTTP viewer and re-seats itself at the newest join point
-    // whenever its destination connects or falls behind.
-    rs_tsout *out;
-    char *out_mode;
-    char *out_target;
-    uint64_t out_gen;
-    uint64_t out_pos;
-    bool out_seated;
+    // Native TS outputs (SRT/UDP/custom pipe). Each consumes the shared ring
+    // like a viewer but keeps the session alive without any HTTP viewer and
+    // re-seats itself at the newest join point whenever its destination
+    // connects or falls behind.
+    rs_ts_sink *sinks;
     bool bound;             // every rendition's init has been handed to the mux
     size_t ntracks;
     struct {
@@ -9867,8 +9880,14 @@ static void ts_session_free(rs_ts_session *s) {
     if (!s) return;
     for (int i = 0; i < s->nhls_wait; i++) free(s->hls_wait[i].key);
     rs_ts_mux_destroy(s->mux);
-    rs_free(s->out_mode);
-    rs_free(s->out_target);
+    while (s->sinks) {
+        rs_ts_sink *sink = s->sinks;
+        s->sinks = sink->next;
+        rs_tsout_destroy(sink->out);
+        rs_free(sink->mode);
+        rs_free(sink->target);
+        free(sink);
+    }
     rs_free(s->stream_id);
     free(s->ring);
     free(s);
@@ -9937,18 +9956,16 @@ static void tsout_reap(restream_server_t *s, bool all) {
     }
 }
 
-static void ts_output_detach(restream_server_t *s, rs_ts_session *sess) {
-    if (!sess || !sess->out) return;
-    rs_tsout *out = sess->out;
-    sess->out = NULL;
-    rs_free(sess->out_mode);
-    rs_free(sess->out_target);
-    sess->out_mode = NULL;
-    sess->out_target = NULL;
-    sess->out_gen = 0;
-    sess->out_pos = 0;
-    sess->out_seated = false;
-    tsout_retire(s, out);
+static void ts_output_detach_all(restream_server_t *s, rs_ts_session *sess) {
+    if (!sess) return;
+    while (sess->sinks) {
+        rs_ts_sink *sink = sess->sinks;
+        sess->sinks = sink->next;
+        tsout_retire(s, sink->out);
+        rs_free(sink->mode);
+        rs_free(sink->target);
+        free(sink);
+    }
 }
 
 static void tsout_log_cb(void *ctx, const char *stream_id, const char *level,
@@ -9957,62 +9974,138 @@ static void tsout_log_cb(void *ctx, const char *stream_id, const char *level,
     if (s) log_record(s, stream_id, level, event, NULL, 0, -1, message);
 }
 
+#define RS_TS_MAX_SINKS 32
+typedef struct {
+    const char *mode;
+    const char *target;
+} ts_desired_sink;
+
+static int collect_ts_sinks(const rs_json *stream, ts_desired_sink *desired,
+                            size_t *out_count, char *errbuf, size_t errbuf_len) {
+    size_t n = 0;
+    const char *mode = rs_json_obj_str(stream, "outputMode", "hls");
+    const char *target = rs_json_obj_str(stream, "outputTarget", "");
+    if (strcmp(mode, "hls") != 0) {
+        char perr[256] = {0};
+        if (rs_tsout_probe(mode, target, perr, sizeof(perr)) != 0) {
+            if (errbuf && errbuf_len)
+                snprintf(errbuf, errbuf_len, "%s", perr[0] ? perr : "invalid primary TS output");
+            return -1;
+        }
+        desired[n].mode = mode;
+        desired[n].target = target;
+        n++;
+    }
+    const rs_json *extra = rs_json_obj_get(stream, "tsOutputs");
+    for (size_t i = 0; i < rs_json_arr_len(extra); i++) {
+        const rs_json *item = rs_json_arr_at(extra, i);
+        const char *em = rs_json_obj_str(item, "mode", "");
+        const char *et = rs_json_obj_str(item, "target", "");
+        if (!em[0] || !et[0]) continue;
+        if (n >= RS_TS_MAX_SINKS) {
+            if (errbuf && errbuf_len)
+                snprintf(errbuf, errbuf_len, "too many native TS outputs (max %d)", RS_TS_MAX_SINKS);
+            return -1;
+        }
+        char perr[256] = {0};
+        if (rs_tsout_probe(em, et, perr, sizeof(perr)) != 0) {
+            if (errbuf && errbuf_len)
+                snprintf(errbuf, errbuf_len, "tsOutputs[%lu] (%s): %s", (unsigned long)i, em,
+                         perr[0] ? perr : "invalid target");
+            return -1;
+        }
+        desired[n].mode = em;
+        desired[n].target = et;
+        n++;
+    }
+    *out_count = n;
+    return 0;
+}
+
 static int ts_output_sync_stream(restream_server_t *s, const char *stream_id,
                                  char *errbuf, size_t errbuf_len) {
     if (!s || !stream_id || !stream_id[0]) return -1;
     const rs_json *stream = rs_panel_find_stream(&s->state, stream_id);
     if (!stream) return -1;
-    const char *mode = rs_json_obj_str(stream, "outputMode", "hls");
-    const char *target = rs_json_obj_str(stream, "outputTarget", "");
-    bool wanted = !rs_json_obj_bool(stream, "directSource", false)
-        && stream_uses_engine(stream)
-        && strcmp(mode, "hls") != 0
-        && stream_engine_owns_output(stream);
+    bool allowed = !rs_json_obj_bool(stream, "directSource", false) && stream_uses_engine(stream);
     rs_ts_session *sess = ts_session_find(s, stream_id);
-    if (!wanted) {
-        if (sess) ts_output_detach(s, sess);
+    if (!allowed) {
+        if (sess) ts_output_detach_all(s, sess);
         return 0;
     }
-    if (sess && sess->out && sess->out_mode && sess->out_target &&
-        !strcmp(sess->out_mode, mode) && !strcmp(sess->out_target, target))
+    ts_desired_sink desired[RS_TS_MAX_SINKS];
+    size_t ndesired = 0;
+    if (collect_ts_sinks(stream, desired, &ndesired, errbuf, errbuf_len) != 0) return -1;
+    if (ndesired == 0) {
+        if (sess) ts_output_detach_all(s, sess);
         return 0;
+    }
     if (!sess) sess = ts_session_open(s, stream_id);
     if (!sess) {
         if (errbuf && errbuf_len) snprintf(errbuf, errbuf_len, "out of memory creating the TS output session");
         return -1;
     }
-    if (sess->out) ts_output_detach(s, sess);
-    char err[256] = {0};
-    rs_tsout *out = rs_tsout_create(stream_id, mode, target, tsout_log_cb, s, err, sizeof(err));
-    if (!out) {
-        if (errbuf && errbuf_len) snprintf(errbuf, errbuf_len, "%s", err[0] ? err : "invalid TS output settings");
-        return -1;
+    bool same = true;
+    size_t i = 0;
+    for (rs_ts_sink *sink = sess->sinks; sink; sink = sink->next, i++) {
+        if (i >= ndesired || strcmp(sink->mode, desired[i].mode) != 0 ||
+            strcmp(sink->target, desired[i].target) != 0) {
+            same = false;
+            break;
+        }
     }
-    if (rs_tsout_start(out, err, sizeof(err)) != 0) {
-        rs_tsout_destroy(out);
-        if (errbuf && errbuf_len) snprintf(errbuf, errbuf_len, "%s", err[0] ? err : "could not start the TS output");
-        return -1;
+    if (same && i == ndesired) return 0;
+
+    ts_output_detach_all(s, sess);
+    rs_ts_sink **tail = &sess->sinks;
+    for (size_t k = 0; k < ndesired; k++) {
+        char err[256] = {0};
+        rs_tsout *out = rs_tsout_create(stream_id, desired[k].mode, desired[k].target,
+                                        tsout_log_cb, s, err, sizeof(err));
+        if (!out) {
+            if (errbuf && errbuf_len)
+                snprintf(errbuf, errbuf_len, "%s", err[0] ? err : "invalid TS output settings");
+            ts_output_detach_all(s, sess);
+            return -1;
+        }
+        if (rs_tsout_start(out, err, sizeof(err)) != 0) {
+            rs_tsout_destroy(out);
+            if (errbuf && errbuf_len)
+                snprintf(errbuf, errbuf_len, "%s", err[0] ? err : "could not start the TS output");
+            ts_output_detach_all(s, sess);
+            return -1;
+        }
+        rs_ts_sink *sink = (rs_ts_sink *)calloc(1, sizeof(*sink));
+        if (!sink) {
+            rs_tsout_destroy(out);
+            if (errbuf && errbuf_len) snprintf(errbuf, errbuf_len, "out of memory");
+            ts_output_detach_all(s, sess);
+            return -1;
+        }
+        sink->out = out;
+        sink->mode = rs_strdup(desired[k].mode);
+        sink->target = rs_strdup(desired[k].target);
+        if (!sink->mode || !sink->target) {
+            rs_tsout_destroy(out);
+            rs_free(sink->mode);
+            rs_free(sink->target);
+            free(sink);
+            if (errbuf && errbuf_len) snprintf(errbuf, errbuf_len, "out of memory");
+            ts_output_detach_all(s, sess);
+            return -1;
+        }
+        *tail = sink;
+        tail = &sink->next;
+        log_recordf(s, stream_id, "info", "tsOutput", NULL, 0, -1,
+                    "native MPEG-TS output configured: %s", sink->mode);
     }
-    sess->out = out;
-    sess->out_mode = rs_strdup(mode);
-    sess->out_target = rs_strdup(target);
-    sess->out_gen = 0;
-    sess->out_pos = 0;
-    sess->out_seated = false;
-    if (!sess->out_mode || !sess->out_target) {
-        ts_output_detach(s, sess);
-        if (errbuf && errbuf_len) snprintf(errbuf, errbuf_len, "out of memory");
-        return -1;
-    }
-    log_recordf(s, stream_id, "info", "tsOutput", NULL, 0, -1,
-                "native MPEG-TS output configured: %s", mode);
     return 0;
 }
 
 static void ts_output_stop_stream(restream_server_t *s, const char *stream_id) {
     if (!s || !stream_id) return;
     rs_ts_session *sess = ts_session_find(s, stream_id);
-    if (sess) ts_output_detach(s, sess);
+    if (sess) ts_output_detach_all(s, sess);
 }
 
 static rs_ts_session *ts_session_open(restream_server_t *s, const char *stream_id) {
@@ -10038,7 +10131,7 @@ static void ts_session_close(restream_server_t *s, const char *stream_id) {
         if (strcmp((*pp)->stream_id, stream_id) == 0) {
             rs_ts_session *dead = *pp;
             *pp = dead->next;
-            ts_output_detach(s, dead);
+            ts_output_detach_all(s, dead);
             // Players still waiting for a first TS-HLS playlist get an answer.
             for (int i = 0; i < dead->nhls_wait; i++) {
                 struct mg_connection *c = conn_by_id(s, dead->hls_wait[i].conn_id);
@@ -10230,7 +10323,7 @@ static bool ts_session_rebuild(restream_server_t *server, rs_ts_session *sess,
     memset(sess->tracks, 0, sizeof(sess->tracks));
     sess->ring_base += sess->ring_len;
     sess->ring_len = 0;
-    sess->out_seated = false;
+    for (rs_ts_sink *sink = sess->sinks; sink; sink = sink->next) sink->seated = false;
     // Keep TS-HLS sequence numbers moving forward across the rebuild — a player
     // that saw a number reused would skip the new media as already played —
     // and flag the first new segment as a discontinuity (new PTS timeline).
@@ -10327,39 +10420,41 @@ static void ts_session_pump(restream_server_t *server, rs_ts_session *sess) {
 // newest keyframe join point.
 static void ts_output_pump(restream_server_t *s, rs_ts_session *sess) {
     (void)s;
-    rs_tsout *out = sess->out;
-    if (!out) return;
-    if (!rs_tsout_ready(out)) {
-        sess->out_seated = false;
-        return;
-    }
-    uint64_t gen = rs_tsout_generation(out);
-    bool reseat = !sess->out_seated || sess->out_gen != gen || sess->out_pos < sess->ring_base;
-    if (reseat) {
-        if (sess->njoins > 0) {
-            sess->out_pos = sess->joins[sess->njoins - 1];
-        } else if (sess->ring_len == 0) {
-            // Before the first muxed bytes arrive the start of the ring is the
-            // PAT/PMT + keyframe, so sending from here keeps the stream joinable.
-            sess->out_pos = sess->ring_base;
-        } else {
-            // Bytes are present but no keyframe has been seen yet. Wait rather
-            // than starting a receiver in the middle of a GOP.
-            sess->out_seated = false;
-            return;
+    for (rs_ts_sink *sink = sess->sinks; sink; sink = sink->next) {
+        rs_tsout *out = sink->out;
+        if (!rs_tsout_ready(out)) {
+            sink->seated = false;
+            continue;
         }
-        sess->out_gen = gen;
-        sess->out_seated = true;
-    }
+        uint64_t gen = rs_tsout_generation(out);
+        bool reseat = !sink->seated || sink->generation != gen || sink->pos < sess->ring_base;
+        if (reseat) {
+            if (sess->njoins > 0) {
+                sink->pos = sess->joins[sess->njoins - 1];
+            } else if (sess->ring_len == 0) {
+                // Before the first muxed bytes arrive the start of the ring is
+                // the PAT/PMT + keyframe, so sending from here keeps the stream
+                // joinable.
+                sink->pos = sess->ring_base;
+            } else {
+                // Bytes are present but no keyframe has been seen yet. Wait
+                // rather than starting a receiver in the middle of a GOP.
+                sink->seated = false;
+                continue;
+            }
+            sink->generation = gen;
+            sink->seated = true;
+        }
 
-    uint64_t head = sess->ring_base + sess->ring_len;
-    if (sess->out_pos >= head) return;
-    size_t offset = (size_t)(sess->out_pos - sess->ring_base);
-    size_t avail = sess->ring_len - offset;
-    if (rs_tsout_push(out, sess->ring + offset, avail))
-        sess->out_pos += avail;
-    else
-        sess->out_seated = false;
+        uint64_t head = sess->ring_base + sess->ring_len;
+        if (sink->pos >= head) continue;
+        size_t offset = (size_t)(sink->pos - sess->ring_base);
+        size_t avail = sess->ring_len - offset;
+        if (rs_tsout_push(out, sess->ring + offset, avail))
+            sink->pos += avail;
+        else
+            sink->seated = false;
+    }
 }
 
 // Moves bytes to one fMP4 tail viewer. Returns false if the viewer should be
@@ -10442,7 +10537,7 @@ static void pump_direct_links(void *arg) {
         rs_ts_session *next = sess->next;
         if (!rs_live_is_running(s->live, sess->stream_id)) {
             ts_session_close(s, sess->stream_id);
-        } else if (sess->viewers > 0 || sess->nhls_wait > 0 || sess->out != NULL ||
+        } else if (sess->viewers > 0 || sess->nhls_wait > 0 || sess->sinks != NULL ||
                    (double)mg_millis() / 1000.0 - sess->hls_seen < RS_TS_HLS_ALIVE_S) {
             sess->idle_pumps = 0;
         } else if (++sess->idle_pumps > RS_TS_LINGER_TICKS) {
@@ -11882,7 +11977,7 @@ void restream_server_destroy(restream_server_t* server) {
         while (server->ts_sessions) {
             rs_ts_session *s = server->ts_sessions;
             server->ts_sessions = s->next;
-            ts_output_detach(server, s);
+            ts_output_detach_all(server, s);
             ts_session_free(s);
         }
         tsout_reap(server, true);

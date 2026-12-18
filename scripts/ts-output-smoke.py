@@ -135,7 +135,7 @@ def ts_ok(data):
         data[i] == 0x47 for i in range(0, len(data), 188))
 
 
-def add_stream(client, base, name, mode, target):
+def add_stream(client, base, name, mode, target, extra=None):
     status, state, _ = client.json("POST", "/api/providers", {"name": name})
     assert status == 200, state
     provider = next(p for p in state["providers"] if p["name"] == name)
@@ -149,6 +149,8 @@ def add_stream(client, base, name, mode, target):
     assert status == 200, state
     body = {"name": "Out", "kind": "mpd", "url": base + "/live.mpd", "inputMode": "internal",
             "outputMode": mode, "outputTarget": target, "parallelDownloads": 2}
+    if extra:
+        body.update(extra)
     status, state, _ = client.json("POST", route + "/streams", body)
     assert status == 200, state
     stream = next(s for p in state["providers"] if p["id"] == provider["id"] for s in p["streams"])
@@ -294,6 +296,54 @@ def test_pipe(client, base, workdir):
     print("PASS: native custom TS pipe without FFmpeg (argv command fed on stdin)", flush=True)
 
 
+def test_multi_output(client, base, workdir):
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp.bind(("127.0.0.1", 0))
+    udp.settimeout(0.5)
+    udp_port = udp.getsockname()[1]
+    capture = Path(workdir) / "capture-multi.py"
+    output = Path(workdir) / "captured-multi.ts"
+    capture.write_text(
+        "import sys\n"
+        "with open(sys.argv[1], 'wb') as f:\n"
+        "    while True:\n"
+        "        b = sys.stdin.buffer.read(4096)\n"
+        "        if not b: break\n"
+        "        f.write(b); f.flush()\n")
+    command = f"{shlex.quote(sys.executable)} {shlex.quote(str(capture))} {shlex.quote(str(output))}"
+    extras = [
+        {"mode": "udpSrt", "target": f"udp://127.0.0.1:{udp_port}"},
+        {"mode": "customPipe", "target": command},
+    ]
+    sid = add_stream(client, base, "TS Multi", "hls", "", extra={"tsOutputs": extras})
+    status, state, _ = client.json("GET", "/api/state")
+    assert status == 200
+    stream = next(s for p in state["providers"] for s in p["streams"] if s["id"] == sid)
+    assert len(stream.get("tsOutputs", [])) == 2
+    status, _, _ = client.json("POST", f"/api/streams/{sid}/start", {})
+    assert status == 200
+    packets = []
+    until = time.time() + 10
+    while time.time() < until:
+        try:
+            packets.append(udp.recvfrom(65535)[0])
+        except socket.timeout:
+            pass
+        if packets and output.exists() and output.stat().st_size >= 188 * 20:
+            break
+    assert len(packets) >= 2 and all(len(p) == 1316 and p[0] == 0x47 for p in packets)
+    assert ts_ok(b"".join(packets))
+    data = output.read_bytes() if output.exists() else b""
+    assert len(data) >= 188 * 10 and ts_ok(data[:len(data) // 188 * 188])
+    entries = logs(client, sid)
+    assert sum(1 for e in entries if e["event"] == "tsOutput") >= 2
+    assert not any(e["event"] == "ffmpegStart" for e in entries)
+    assert client.json("POST", f"/api/streams/{sid}/stop", {})[0] == 200
+    time.sleep(0.8)
+    udp.close()
+    print("PASS: multiple native TS outputs on one stream (UDP + custom pipe alongside HLS)", flush=True)
+
+
 def test_srt(client, base, workdir):
     try:
         srt = SrtLib()
@@ -384,6 +434,7 @@ def main():
             base = f"http://127.0.0.1:{origin.port}"
             test_udp(client, base, workdir)
             test_pipe(client, base, workdir)
+            test_multi_output(client, base, workdir)
             if args.srt:
                 test_srt(client, base, workdir)
     print("TS output smoke: all checks PASS", flush=True)

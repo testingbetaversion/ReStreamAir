@@ -99,7 +99,11 @@ writes:
 These outputs are live fan-out taps of the same mux used by
 `/direct/<id>.ts`: a receiver joins at the newest keyframe, output is bounded in
 memory, and a dropped destination reconnects/resumes at the next keyframe with
-backoff. HLS/Direct playback stays available on the stream. Native SRT requires
+backoff. HLS/Direct playback stays available on the stream. The stream's
+**Additional MPEG-TS outputs** field (`tsOutputs` in the API) adds more sinks
+alongside the primary output, one per line in the panel (`udpSrt udp://...`,
+`srtServer 9000`, `customPipe command args`), so one stream can feed several
+UDP/SRT/pipe destinations without FFmpeg. Native SRT requires
 libsrt development files at build time (`libsrt-openssl-dev` or
 `libsrt-gnutls-dev`, detected through pkg-config); when absent, those SRT modes
 fall back to the supervised FFmpeg pipeline. **Custom FFmpeg output** remains

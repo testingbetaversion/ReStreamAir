@@ -1294,6 +1294,10 @@ function renderEditor() {
   form.elements.inputMode.value = stream.inputMode || "internal";
   form.elements.outputMode.value = stream.outputMode || "hls";
   form.elements.outputTarget.value = stream.outputTarget || "";
+  form.elements.tsOutputs.value = (stream.tsOutputs || [])
+    .map((entry) => typeof entry === "string" ? entry : `${entry.mode || ""} ${entry.target || ""}`.trim())
+    .filter(Boolean)
+    .join("\n");
   form.elements.pipeCommand.value = stream.pipeCommand || "";
   if (form.elements.nm3u8dlreParams) {
     form.elements.nm3u8dlreParams.value = stream.nm3u8dlreParams || "";
@@ -1446,6 +1450,10 @@ function streamPayload() {
     inputMode: form.elements.inputMode.value,
     outputMode: form.elements.outputMode.value,
     outputTarget: form.elements.outputTarget.value,
+    tsOutputs: form.elements.tsOutputs.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => {
+      const match = line.match(/^(\S+)\s+(.+)$/);
+      return match ? { mode: match[1], target: match[2].trim() } : { mode: line, target: "" };
+    }).filter((entry) => entry.target),
     pipeCommand: form.elements.pipeCommand.value,
     nm3u8dlreParams: form.elements.nm3u8dlreParams?.value || "",
     sessionManifest: form.elements.sessionManifest.checked,

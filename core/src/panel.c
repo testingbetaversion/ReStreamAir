@@ -2,6 +2,7 @@
 #include "rs_tsout.h"
 #include "rs_provider_options.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -129,6 +130,53 @@ static const char *valid_inputs[] = {"internal", "engine", "ffmpegResident", "ff
                                      "ffmpegMultiTsHls", "ffmpegFmp4Hls", "hlsBuffered", "pipe",
                                      "nm3u8dlre"};
 
+static bool native_ts_output_mode(const char *mode) {
+    return mode && (!strcmp(mode, "srtServer") || !strcmp(mode, "udpSrt") ||
+                    !strcmp(mode, "customPipe"));
+}
+
+// Additional native TS sinks. Accepts either objects {mode, target} or
+// argv-like lines "mode target"; both normalize to [{mode, target}, ...].
+static rs_json *normalize_ts_outputs(const rs_json *in) {
+    rs_json *out = rs_json_new_arr();
+    if (!out || !in || rs_json_type_of(in) != RS_JSON_ARR) return out;
+    for (size_t i = 0; i < rs_json_arr_len(in); i++) {
+        const rs_json *item = rs_json_arr_at(in, i);
+        char *mode = NULL, *target = NULL;
+        if (rs_json_type_of(item) == RS_JSON_STR) {
+            const char *raw = rs_json_as_str(item, "");
+            char *line = rs_trim_dup(raw, strlen(raw), true);
+            if (line && line[0]) {
+                char *p = line;
+                while (*p && !isspace((unsigned char)*p)) p++;
+                if (*p) {
+                    *p++ = '\0';
+                    while (*p && isspace((unsigned char)*p)) p++;
+                    if (*p) {
+                        mode = rs_strdup(line);
+                        target = rs_strdup(p);
+                    }
+                }
+            }
+            free(line);
+        } else if (rs_json_type_of(item) == RS_JSON_OBJ) {
+            const char *raw_mode = rs_json_obj_str(item, "mode", "");
+            const char *raw_target = rs_json_obj_str(item, "target", "");
+            mode = rs_trim_dup(raw_mode, strlen(raw_mode), true);
+            target = rs_trim_dup(raw_target, strlen(raw_target), true);
+        }
+        if (mode && target && native_ts_output_mode(mode) && target[0]) {
+            rs_json *entry = rs_json_new_obj();
+            rs_json_obj_set_str(entry, "mode", mode);
+            rs_json_obj_set_str(entry, "target", target);
+            rs_json_arr_push(out, entry);
+        }
+        free(mode);
+        free(target);
+    }
+    return out;
+}
+
 // Builds a stream object from a body, applying every default and clamp but no
 // validation. Split out of stream_from_body so the channel/event import can
 // mint a fully-formed stream from an empty body: an imported entry carries no
@@ -209,6 +257,7 @@ static rs_json *stream_build(const rs_json *body, const char *id) {
     }
     rs_json_obj_set_str(s, "outputMode", output_ok ? output_mode : "hls");
     rs_json_obj_set_str(s, "outputTarget", rs_json_obj_str(body, "outputTarget", ""));
+    rs_json_obj_set(s, "tsOutputs", normalize_ts_outputs(rs_json_obj_get(body, "tsOutputs")));
     rs_json_obj_set_str(s, "pipeCommand", rs_json_obj_str(body, "pipeCommand", ""));
 
     // cdnUrls: an array of strings or a newline-separated string, keeping only
@@ -319,9 +368,12 @@ static rs_json *stream_view(const rs_state *st, const rs_json *stream, const cha
     // process, same outputs as a DASH stream on the engine.
     bool engine_hls = strcmp(input_mode, "engine") == 0 && strcmp(kind, "m3u8") == 0;
     bool engine_source = (strcmp(kind, "mpd") == 0 && strcmp(input_mode, "internal") == 0) || engine_hls;
+    const rs_json *extra_ts = rs_json_obj_get(stream, "tsOutputs");
+    bool has_extra_ts = extra_ts && rs_json_type_of(extra_ts) == RS_JSON_ARR &&
+                        rs_json_arr_len(extra_ts) > 0;
     bool native_output = strcmp(output_mode, "hls") == 0 ||
         (engine_source &&
-         (strcmp(output_mode, "customPipe") == 0 ||
+         (has_extra_ts || strcmp(output_mode, "customPipe") == 0 ||
           ((strcmp(output_mode, "srtServer") == 0 || strcmp(output_mode, "udpSrt") == 0) &&
            rs_tsout_probe(output_mode, rs_json_obj_str(stream, "outputTarget", ""), NULL, 0) == 0)));
     bool process_pipeline = (strcmp(input_mode, "internal") != 0 && !engine_hls) ||

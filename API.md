@@ -477,6 +477,7 @@ across PUT; it is not writable through the ordinary editor route.
 | `decryptionKeys`, `hlsKey`, `hlsIV` | Strings, `""`. DASH KID:KEY pairs; HLS AES key/IV in hex. |
 | `inputMode` | `internal` default, `engine`, `hlsBuffered`, `ffmpegResident`, `ffmpegTsHls`, `ffmpegMultiTsHls`, `ffmpegFmp4Hls`, `pipe`, `nm3u8dlre`. |
 | `outputMode`, `outputTarget` | `hls` default, `srtServer`, `udpSrt`, `customPipe`, `custom`; destination string `""`. See below for the native internal-engine outputs and FFmpeg fallback. |
+| `tsOutputs` | Array of extra native TS outputs, `[]`. Entries are `{"mode":"udpSrt"\|"srtServer"\|"customPipe","target":"..."}` or argv-like strings `"mode target"`; normalized to objects. They run alongside `outputMode`/`outputTarget` on internal-engine streams (max 32 total). |
 | `pipeCommand`, `nm3u8dlreParams` | Strings, `""`; argv-style command / external-tool options. |
 | `cdnUrls` | HTTP(S) URL string array, `[]`. Invalid entries are dropped. |
 | `cdnHeaders` | Session output: per-CDN manifest/media headers keyed by manifest URL. Populated by the manifest script; preserved on editor saves. |
@@ -524,6 +525,11 @@ program is restarted with backoff. When native SRT support is not compiled in,
 `srtServer`/`srt://` targets fall back to the FFmpeg output pipeline instead.
 `custom` remains raw FFmpeg output arguments and is not used by the internal
 engine; use `customPipe` for a native program sink.
+
+`tsOutputs` adds multiple native sinks to the same stream: for example one
+stream with `outputMode: "hls"` can feed a UDP multicast target, an SRT listener
+and a custom pipe simultaneously. All sinks share the same muxed TS stream and
+each has its own reconnect/keyframe cursor and bounded queue.
 
 `engine` runs an HLS source (`kind: "m3u8"`) on the internal live engine, the
 same one DASH streams use, instead of per-request pass-through: it follows one
