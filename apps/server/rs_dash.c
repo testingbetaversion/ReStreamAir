@@ -1105,14 +1105,18 @@ static rs_json *smooth_plan(xmlNode *si, const char *base, const char *rep_id, c
     size_t nchunks = 0, cap = 0;
     int max_chunks = want > 0 ? want + 4 : 256;
     if (max_chunks > RS_DASH_MAX_SEGMENTS) max_chunks = RS_DASH_MAX_SEGMENTS;
+    uint64_t next_t = 0;
     for (xmlNode *c = si->children; c; c = c->next) {
         if (!node_is(c, "c")) continue;
         char *t_s = attr(c, "t"), *d_s = attr(c, "d"), *r_s = attr(c, "r");
-        uint64_t t = t_s ? strtoull(t_s, NULL, 10) : 0;
+        uint64_t t = t_s ? strtoull(t_s, NULL, 10) : next_t;
         uint32_t d = d_s ? (uint32_t)strtoul(d_s, NULL, 10) : 0;
         uint64_t repeats = r_s ? strtoull(r_s, NULL, 10) : 0;
-        if (d == 0) { free(t_s); free(d_s); free(r_s); continue; }
-        uint64_t total = repeats + 1;
+        free(t_s); free(d_s); free(r_s);
+        if (d == 0) continue;
+        uint64_t total_all = repeats + 1;
+        next_t = t + total_all * (uint64_t)d;
+        uint64_t total = total_all;
         uint64_t skip = total > (uint64_t)max_chunks ? total - (uint64_t)max_chunks : 0;
         t += skip * d;
         total -= skip;
@@ -1128,7 +1132,6 @@ static rs_json *smooth_plan(xmlNode *si, const char *base, const char *rep_id, c
             chunks[nchunks].d = d;
             nchunks++;
         }
-        free(t_s); free(d_s); free(r_s);
     }
     size_t keep = nchunks;
     if (want > 0 && keep > (size_t)want) keep = (size_t)want;

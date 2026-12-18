@@ -13,7 +13,6 @@
 #include "rs_tsout.h"
 #include "rs_ffargs.h"
 #include "rs_proc.h"
-#include "rs_thread.h"
 #include "rs_internal.h"
 
 #include <ctype.h>
@@ -25,6 +24,8 @@
 #include <string.h>
 
 #ifdef _WIN32
+// winsock2 must precede windows.h (rs_thread.h includes the latter through the
+// Win32 shim, so the network headers come first here).
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -33,7 +34,9 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 typedef SOCKET rs_sock_t;
+typedef int rs_socklen_t;
 #define RS_BAD_SOCK INVALID_SOCKET
 #define rs_sock_close closesocket
 #else
@@ -46,9 +49,12 @@ typedef SOCKET rs_sock_t;
 #include <sys/types.h>
 #include <unistd.h>
 typedef int rs_sock_t;
+typedef socklen_t rs_socklen_t;
 #define RS_BAD_SOCK (-1)
 #define rs_sock_close close
 #endif
+
+#include "rs_thread.h"
 
 #ifdef RS_HAVE_SRT
 #define SRT_NO_DEPRECATED 1
@@ -720,6 +726,7 @@ static size_t queue_pop(rs_tsout *o, uint8_t *out, size_t want, int timeout_ms) 
     return got;
 }
 
+#ifdef RS_HAVE_SRT
 // Non-blocking variant for the multi-caller SRT listener loop.
 static size_t queue_try_pop(rs_tsout *o, uint8_t *out, size_t want) {
     pthread_mutex_lock(&o->mu);
@@ -728,6 +735,7 @@ static size_t queue_try_pop(rs_tsout *o, uint8_t *out, size_t want) {
     pthread_mutex_unlock(&o->mu);
     return got;
 }
+#endif
 
 bool rs_tsout_ready(rs_tsout *o) {
     if (!o) return false;
@@ -873,7 +881,7 @@ static int udp_configure(rs_tsout *o, rs_sock_t fd, const struct addrinfo *res,
 }
 
 static long udp_send(rs_sock_t fd, const uint8_t *data, size_t len,
-                     const struct sockaddr *addr, socklen_t addrlen) {
+                     const struct sockaddr *addr, rs_socklen_t addrlen) {
 #ifdef _WIN32
     int n = sendto(fd, (const char *)data, (int)len, 0, addr, (int)addrlen);
     if (n >= 0) return (long)n;
@@ -947,7 +955,8 @@ static void run_udp(rs_tsout *o) {
                 if (!running) break;
                 continue;
             }
-            long n = udp_send(fd, payload, got, res->ai_addr, res->ai_addrlen);
+            long n = udp_send(fd, payload, got, res->ai_addr,
+                              (rs_socklen_t)res->ai_addrlen);
             if (n < 0) {
                 if (fail_logged++ < 3 || (fail_logged % 100) == 0)
                     log_msg(o, "error", "tsOutputError", "UDP send to %s:%s failed",
